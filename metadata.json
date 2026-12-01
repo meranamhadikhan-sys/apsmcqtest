@@ -1,0 +1,8 @@
+{
+  "name": "MeritExam — Federal Board (All Classes)",
+  "description": "Federal Board (FBISE / NBF) — All Classes (9th, 10th, 1st A & 2nd Year) online MCQ & exam paper portal strictly for Federal Board (FBISE / National Book Foundation — NBF).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
