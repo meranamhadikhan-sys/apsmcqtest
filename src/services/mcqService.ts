@@ -79,15 +79,7 @@ function isNetworkFetchError(err: unknown): boolean {
 async function requestGenerateEndpoint(
   url: string,
   req: GenerateMCQRequest,
-): Promise<
-  | {
-      kind: 'json';
-      status: number;
-      ok: boolean;
-      data: GenerateMCQResponse & { error?: string; errorMessage?: string; quotaScope?: string };
-    }
-  | { kind: 'html'; status: number }
-> {
+): Promise<{ kind: 'json'; status: number; ok: boolean; data: GenerateMCQResponse & { error?: string } } | { kind: 'html'; status: number }> {
   let response: Response;
   try {
     response = await fetch(url, {
@@ -121,13 +113,9 @@ async function requestGenerateEndpoint(
     return { kind: 'html', status: response.status };
   }
 
-  let parsed: (GenerateMCQResponse & { error?: string; errorMessage?: string; quotaScope?: string }) | null = null;
+  let parsed: (GenerateMCQResponse & { error?: string }) | null = null;
   try {
-    parsed = JSON.parse(rawText) as GenerateMCQResponse & {
-      error?: string;
-      errorMessage?: string;
-      quotaScope?: string;
-    };
+    parsed = JSON.parse(rawText) as GenerateMCQResponse & { error?: string };
   } catch {
     const err = new Error(
       `Server returned an invalid response (HTTP ${response.status}). Please try again.`,
@@ -186,22 +174,10 @@ async function executeSingleGenerateCall(
   }
 
   if (!result.ok) {
-    const serverMsg =
-      (typeof result.data.error === 'string' && result.data.error.trim()) ||
-      (typeof result.data.errorMessage === 'string' && result.data.errorMessage.trim()) ||
-      '';
-    const fallbackMsg =
-      result.status === 502 || result.status === 504
-        ? `Server timed out while generating this section (HTTP ${result.status}). Please try again or reduce the batch size.`
-        : `Failed to generate paper from server (HTTP ${result.status}).`;
-    const err = new Error(serverMsg || fallbackMsg) as Error & {
-      status?: number;
-      quotaScope?: string;
-    };
+    const err = new Error(
+      result.data.error || `Failed to generate paper from server (HTTP ${result.status}).`,
+    ) as Error & { status?: number };
     err.status = result.status;
-    if (typeof result.data.quotaScope === 'string') {
-      err.quotaScope = result.data.quotaScope;
-    }
     throw err;
   }
 
@@ -217,24 +193,8 @@ function isRetryableTimeoutError(err: unknown): boolean {
   if (isNetworkFetchError(err)) return true;
   const status = (err as { status?: number } | null)?.status;
   if (status === 502 || status === 503 || status === 504) return true;
-  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
-  return (
-    msg.includes('502') ||
-    msg.includes('503') ||
-    msg.includes('504') ||
-    msg.includes('timed out') ||
-    msg.includes('timeout') ||
-    msg.includes('failed to fetch')
-  );
-}
-
-function isRetryableRateLimitError(err: unknown): boolean {
-  const status = (err as { status?: number; quotaScope?: string } | null)?.status;
-  const quotaScope = (err as { quotaScope?: string } | null)?.quotaScope;
-  if (status !== 429) return false;
-  if (quotaScope === 'daily') return false;
-  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
-  return !msg.includes('daily');
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return msg.includes('502') || msg.includes('503') || msg.includes('504') || msg.includes('Failed to fetch');
 }
 
 export async function generateMCQsFromServer(
@@ -248,14 +208,12 @@ export async function generateMCQsFromServer(
   const includeLongOr = req.includeLongOr === true;
 
   const canRunSingleFastCall =
-    (totalRequestedMcqs <= 6 && totalRequestedShort === 0 && totalRequestedLong === 0) ||
-    (totalRequestedMcqs === 0 && totalRequestedShort <= 3 && !includeShortOr && totalRequestedLong === 0) ||
-    (totalRequestedMcqs === 0 && totalRequestedShort === 0 && totalRequestedLong === 1 && !includeLongOr) ||
-    (totalRequestedMcqs <= 4 && totalRequestedShort <= 1 && !includeShortOr && totalRequestedLong === 0);
+    totalRequestedMcqs <= 8 &&
+    totalRequestedShort + totalRequestedLong <= 2 &&
+    !(includeShortOr && totalRequestedShort > 1) &&
+    !(includeLongOr && totalRequestedLong > 1);
 
   if (canRunSingleFastCall) {
-    const isSingleItem =
-      totalRequestedMcqs <= 1 && totalRequestedShort <= 1 && totalRequestedLong <= 1;
     try {
       return await executeSingleGenerateCall({
         ...req,
@@ -264,27 +222,8 @@ export async function generateMCQsFromServer(
         longQuestionCount: totalRequestedLong,
       });
     } catch (err) {
-      if (isRetryableRateLimitError(err)) {
-        onProgress?.(0, Math.max(1, totalRequestedMcqs + totalRequestedShort + totalRequestedLong), 'AI rate-limit pause — retrying in 5s...');
-        await new Promise((r) => setTimeout(r, 5000));
-        return await executeSingleGenerateCall({
-          ...req,
-          questionCount: totalRequestedMcqs,
-          shortQuestionCount: totalRequestedShort,
-          longQuestionCount: totalRequestedLong,
-        });
-      }
-      if (!isRetryableTimeoutError(err)) {
+      if (!isRetryableTimeoutError(err) || (totalRequestedMcqs <= 4 && totalRequestedShort + totalRequestedLong <= 1)) {
         throw err;
-      }
-      if (isSingleItem) {
-        await new Promise((r) => setTimeout(r, 600));
-        return await executeSingleGenerateCall({
-          ...req,
-          questionCount: totalRequestedMcqs,
-          shortQuestionCount: totalRequestedShort,
-          longQuestionCount: totalRequestedLong,
-        });
       }
     }
   }
@@ -294,18 +233,13 @@ export async function generateMCQsFromServer(
   const collectedLong: SubjectiveQuestion[] = [];
   let suggestedTitle = '';
 
-  // 1. Generate Short Questions in Netlify-safe batches (well within 10s limit)
+  // 1. Generate Short Questions in Netlify-safe batches
   if (totalRequestedShort > 0) {
-    let shortBatchSize = includeShortOr ? 2 : 4;
+    let shortBatchSize = includeShortOr ? 4 : 6;
     let shortRemaining = totalRequestedShort;
     let shortBatchIdx = 0;
-    let sameSizeRetries = 0;
-    let rateLimitRetries = 0;
 
-    while (shortRemaining > 0 && shortBatchIdx < 40) {
-      if (shortBatchIdx > 0 && sameSizeRetries === 0 && rateLimitRetries === 0) {
-        await new Promise((r) => setTimeout(r, 350));
-      }
+    while (shortRemaining > 0 && shortBatchIdx < 20) {
       const chunkShort = Math.min(shortRemaining, shortBatchSize);
       const avoidShortPrompts = collectedShort
         .slice(-40)
@@ -320,33 +254,11 @@ export async function generateMCQsFromServer(
           longQuestionCount: 0,
           ...(avoidShortPrompts.length > 0 ? { avoidPrompts: avoidShortPrompts } : {}),
         });
-        sameSizeRetries = 0;
-        rateLimitRetries = 0;
       } catch (err) {
-        if (isRetryableRateLimitError(err) && rateLimitRetries < 2) {
-          rateLimitRetries += 1;
+        if (isRetryableTimeoutError(err) && chunkShort > 2) {
+          shortBatchSize = Math.max(2, Math.floor(chunkShort / 2));
           shortBatchIdx += 1;
-          onProgress?.(
-            Math.min(collectedShort.length, totalRequestedShort),
-            totalRequestedShort,
-            'AI rate-limit pause — resuming Short Qs in 5s...',
-          );
-          await new Promise((r) => setTimeout(r, 5000));
           continue;
-        }
-        if (isRetryableTimeoutError(err)) {
-          if (chunkShort > 1) {
-            shortBatchSize = Math.max(1, Math.floor(chunkShort / 2));
-            sameSizeRetries = 0;
-            shortBatchIdx += 1;
-            continue;
-          }
-          if (sameSizeRetries < 2) {
-            sameSizeRetries += 1;
-            shortBatchIdx += 1;
-            await new Promise((r) => setTimeout(r, 700));
-            continue;
-          }
         }
         throw err;
       }
@@ -373,18 +285,13 @@ export async function generateMCQsFromServer(
     }
   }
 
-  // 2. Generate Long Questions in Netlify-safe batches (1-2 per call to avoid 10s timeout)
+  // 2. Generate Long Questions in Netlify-safe batches
   if (totalRequestedLong > 0) {
-    let longBatchSize = includeLongOr ? 1 : 2;
+    let longBatchSize = includeLongOr ? 2 : 4;
     let longRemaining = totalRequestedLong;
     let longBatchIdx = 0;
-    let sameSizeRetries = 0;
-    let rateLimitRetries = 0;
 
-    while (longRemaining > 0 && longBatchIdx < 30) {
-      if ((longBatchIdx > 0 || collectedShort.length > 0) && sameSizeRetries === 0 && rateLimitRetries === 0) {
-        await new Promise((r) => setTimeout(r, 350));
-      }
+    while (longRemaining > 0 && longBatchIdx < 18) {
       const chunkLong = Math.min(longRemaining, longBatchSize);
       const startIdx = collectedLong.length;
       const chunkLongMarksList = Array.isArray(req.longMarksList)
@@ -406,33 +313,11 @@ export async function generateMCQsFromServer(
             : {}),
           ...(avoidLongPrompts.length > 0 ? { avoidPrompts: avoidLongPrompts } : {}),
         });
-        sameSizeRetries = 0;
-        rateLimitRetries = 0;
       } catch (err) {
-        if (isRetryableRateLimitError(err) && rateLimitRetries < 2) {
-          rateLimitRetries += 1;
+        if (isRetryableTimeoutError(err) && chunkLong > 1) {
+          longBatchSize = Math.max(1, Math.floor(chunkLong / 2));
           longBatchIdx += 1;
-          onProgress?.(
-            Math.min(collectedLong.length, totalRequestedLong),
-            totalRequestedLong,
-            'AI rate-limit pause — resuming Long Qs in 5s...',
-          );
-          await new Promise((r) => setTimeout(r, 5000));
           continue;
-        }
-        if (isRetryableTimeoutError(err)) {
-          if (chunkLong > 1) {
-            longBatchSize = 1;
-            sameSizeRetries = 0;
-            longBatchIdx += 1;
-            continue;
-          }
-          if (sameSizeRetries < 2) {
-            sameSizeRetries += 1;
-            longBatchIdx += 1;
-            await new Promise((r) => setTimeout(r, 700));
-            continue;
-          }
         }
         throw err;
       }
@@ -462,21 +347,12 @@ export async function generateMCQsFromServer(
     }
   }
 
-  // 3. Generate MCQs in Netlify-safe fast batches (6 per call, auto-shrink down to 1 on slow responses)
+  // 3. Generate MCQs in Netlify-safe batches
   let remaining = totalRequestedMcqs - collectedQuestions.length;
   let batchIndex = 0;
-  let activeBatchSize = 6;
-  let sameSizeRetries = 0;
-  let rateLimitRetries = 0;
+  let activeBatchSize = 10;
 
-  while (remaining > 0 && batchIndex < 80) {
-    if (
-      (batchIndex > 0 || collectedShort.length > 0 || collectedLong.length > 0) &&
-      sameSizeRetries === 0 &&
-      rateLimitRetries === 0
-    ) {
-      await new Promise((r) => setTimeout(r, 350));
-    }
+  while (remaining > 0 && batchIndex < 35) {
     const chunkCount = Math.min(remaining, activeBatchSize);
     const avoidPrompts = collectedQuestions
       .slice(-50)
@@ -491,33 +367,11 @@ export async function generateMCQsFromServer(
         longQuestionCount: 0,
         ...(avoidPrompts.length > 0 ? { avoidPrompts } : {}),
       });
-      sameSizeRetries = 0;
-      rateLimitRetries = 0;
     } catch (err) {
-      if (isRetryableRateLimitError(err) && rateLimitRetries < 2) {
-        rateLimitRetries += 1;
+      if (isRetryableTimeoutError(err) && chunkCount > 4) {
+        activeBatchSize = Math.max(4, Math.floor(chunkCount / 2));
         batchIndex += 1;
-        onProgress?.(
-          Math.min(collectedQuestions.length, totalRequestedMcqs),
-          totalRequestedMcqs,
-          'AI rate-limit pause — resuming MCQs in 5s...',
-        );
-        await new Promise((r) => setTimeout(r, 5000));
         continue;
-      }
-      if (isRetryableTimeoutError(err)) {
-        if (chunkCount > 1) {
-          activeBatchSize = Math.max(1, Math.floor(chunkCount / 2));
-          sameSizeRetries = 0;
-          batchIndex += 1;
-          continue;
-        }
-        if (sameSizeRetries < 2) {
-          sameSizeRetries += 1;
-          batchIndex += 1;
-          await new Promise((r) => setTimeout(r, 700));
-          continue;
-        }
       }
       throw err;
     }

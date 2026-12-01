@@ -449,45 +449,114 @@ function createMultilineTextRuns(text: string, size = 20, color = '334155', bold
   return runs;
 }
 
-/**
- * Generates a native, editable Microsoft Word (.docx) document matching
- * the official FBISE / school question paper layout and optional answer key.
- */
-export async function exportPaperToWord(input: WordPaperExportInput): Promise<void> {
+interface HeaderAndMcqsWordContext {
+  children: Array<Paragraph | Table>;
+  title: string;
+  board: ExamBoard;
+  schoolName: string;
+  examLabel: string;
+  sessionLabel: string;
+  formattedDate: string;
+  grade: GradeLevel;
+  subject: SubjectName;
+  durationMinutes: number;
+  resolvedSectionATime: number;
+  patternLabel: string;
+  marksPerQuestion: number;
+  marksPerQuestionPhrase: string;
+  totalMarks: number;
+  mcqTotalMarks: number;
+  mcqQuestionNum: number;
+  questions: MCQQuestion[];
+  hasSubjectiveSections: boolean;
+  paperStyle: 'fbise_official' | 'apsacs_official' | 'standard';
+  compactLayout: boolean;
+  twoColumnMcqs: boolean;
+  showOmrGrid: boolean;
+  customMonogramUrl: string;
+  monogramImg: { bytes: Uint8Array; width: number; height: number } | null;
+  negativeMarking?: boolean;
+  negativeMarksPerWrong?: number;
+  setBadge?: { setLabel: string; versionCode: string };
+}
+
+function createSetBadgeParagraphs(setLabel: string, versionCode: string, darkBg = true): Paragraph[] {
+  const labelColor = darkBg ? 'CBD5E1' : '475569';
+  const mainColor = darkBg ? 'FFFFFF' : '0F172A';
+  const verColor = darkBg ? 'E2E8F0' : '334155';
+  return [
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { before: 0, after: 12 },
+      children: [
+        new TextRun({
+          text: 'PAPER SET',
+          bold: true,
+          size: 14,
+          color: labelColor,
+          font: 'Calibri',
+        }),
+      ],
+    }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { before: 0, after: 12 },
+      children: [
+        new TextRun({
+          text: `SET ${setLabel}`,
+          bold: true,
+          size: 28,
+          color: mainColor,
+          font: 'Calibri',
+        }),
+      ],
+    }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { before: 0, after: 0 },
+      children: [
+        new TextRun({
+          text: `Ver: ${versionCode}`,
+          size: 14,
+          color: verColor,
+          font: 'Calibri',
+        }),
+      ],
+    }),
+  ];
+}
+
+function appendHeaderAndMcqsToWord(ctx: HeaderAndMcqsWordContext): void {
   const {
+    children,
     title,
     board,
     schoolName,
     examLabel,
-    sessionLabel = 'SESSION 2026-2027',
+    sessionLabel,
     formattedDate,
     grade,
     subject,
-    topic,
     durationMinutes,
-    sectionATimeMinutes,
-    patternLabel = '',
+    resolvedSectionATime,
+    patternLabel,
     marksPerQuestion,
+    marksPerQuestionPhrase,
     totalMarks,
     mcqTotalMarks,
-    shortTotalMarks,
-    longTotalMarks,
+    mcqQuestionNum,
     questions,
-    shortQuestions,
-    longQuestions,
-    shortChoiceNote,
-    longChoiceNote,
+    hasSubjectiveSections,
     paperStyle,
-    paperSize,
     compactLayout,
-    sideBySideOr,
     twoColumnMcqs,
     showOmrGrid,
-    showMonogram = true,
-    customMonogramUrl = '',
-    separateSectionA,
-    includeAnswerKey,
-  } = input;
+    customMonogramUrl,
+    monogramImg,
+    negativeMarking = false,
+    negativeMarksPerWrong = 1,
+    setBadge,
+  } = ctx;
 
   const CIRCLED_DIGITS = ['⓪', '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'];
   const CIRCLED_LETTERS = ['Ⓐ', 'Ⓑ', 'Ⓒ', 'Ⓓ'];
@@ -500,35 +569,8 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
   const isApsacs = paperStyle === 'apsacs_official';
   const isOfficial = paperStyle === 'fbise_official' || isApsacs;
   const romanGrade = getRomanGradeNumeral(grade);
-  const marksPerQuestionPhrase =
-    marksPerQuestion === 1
-      ? 'one mark'
-      : marksPerQuestion < 1
-        ? `${marksPerQuestion} mark`
-        : `${marksPerQuestion} marks`;
-  const mcqQuestionNum = questions.length > 0 ? 1 : 0;
-  const shortQuestionNum = shortQuestions.length > 0 ? mcqQuestionNum + 1 : 0;
-  const longStartNum = (shortQuestionNum || mcqQuestionNum) + 1;
   const boardLevelCode = getBoardLevelCode(grade);
-  const resolvedSectionATime = estimateSectionATimeMinutes(
-    grade,
-    questions.length,
-    sectionATimeMinutes,
-  );
-  const subjectiveTotalMarks = Math.round((shortTotalMarks + longTotalMarks) * 100) / 100;
-  const resolvedSubjectiveTime =
-    questions.length > 0 && (shortQuestions.length > 0 || longQuestions.length > 0)
-      ? Math.max(15, durationMinutes - resolvedSectionATime)
-      : durationMinutes;
-  const hasShortOr = shortQuestions.some((q) => Boolean(q.orPrompt?.trim()));
-  const hasLongOr = longQuestions.some((q) => Boolean(q.orPrompt?.trim()));
   const isRtlSubject = subject === 'Urdu' || subject === 'Islamiat';
-
-  const children: Array<Paragraph | Table> = [];
-
-  const monogramImg = showMonogram && (isApsacs || Boolean(customMonogramUrl.trim()))
-    ? await getMonogramForWordExport(customMonogramUrl)
-    : null;
 
   const createMonogramParagraph = (targetHeightPx: number, afterSpacing = 25): Paragraph | null => {
     if (!monogramImg) return null;
@@ -752,36 +794,115 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
               rows: [
                 new TableRow({
                   cantSplit: true,
-                  children: [
-                    new TableCell({
-                      width: { size: 42, type: WidthType.PERCENTAGE },
-                      borders: NO_CELL_BORDERS,
-                      margins: { top: 0, bottom: 20, left: 20, right: 40 },
-                      children: omrBlockParagraphs(4, 'Version No', '[ ][ ][ ][ ]'),
-                    }),
-                    new TableCell({
-                      width: { size: 58, type: WidthType.PERCENTAGE },
-                      borders: NO_CELL_BORDERS,
-                      margins: { top: 0, bottom: 20, left: 40, right: 20 },
-                      children: omrBlockParagraphs(6, 'Roll Number', '[ ][ ][ ][ ][ ][ ]'),
-                    }),
-                  ],
+                  children: setBadge
+                    ? [
+                        new TableCell({
+                          width: { size: 34, type: WidthType.PERCENTAGE },
+                          borders: NO_CELL_BORDERS,
+                          margins: { top: 0, bottom: 20, left: 10, right: 20 },
+                          children: omrBlockParagraphs(4, 'Version No', '[ ][ ][ ][ ]'),
+                        }),
+                        new TableCell({
+                          width: { size: 46, type: WidthType.PERCENTAGE },
+                          borders: NO_CELL_BORDERS,
+                          margins: { top: 0, bottom: 20, left: 20, right: 20 },
+                          children: omrBlockParagraphs(6, 'Roll Number', '[ ][ ][ ][ ][ ][ ]'),
+                        }),
+                        new TableCell({
+                          width: { size: 20, type: WidthType.PERCENTAGE },
+                          verticalAlign: VerticalAlign.TOP,
+                          shading: { type: ShadingType.CLEAR, color: 'auto', fill: '0F172A' },
+                          borders: {
+                            top: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                            bottom: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                            left: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                            right: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                          },
+                          margins: { top: 45, bottom: 45, left: 30, right: 30 },
+                          children: createSetBadgeParagraphs(setBadge.setLabel, setBadge.versionCode, true),
+                        }),
+                      ]
+                    : [
+                        new TableCell({
+                          width: { size: 42, type: WidthType.PERCENTAGE },
+                          borders: NO_CELL_BORDERS,
+                          margins: { top: 0, bottom: 20, left: 20, right: 40 },
+                          children: omrBlockParagraphs(4, 'Version No', '[ ][ ][ ][ ]'),
+                        }),
+                        new TableCell({
+                          width: { size: 58, type: WidthType.PERCENTAGE },
+                          borders: NO_CELL_BORDERS,
+                          margins: { top: 0, bottom: 20, left: 40, right: 20 },
+                          children: omrBlockParagraphs(6, 'Roll Number', '[ ][ ][ ][ ][ ][ ]'),
+                        }),
+                      ],
                 }),
               ],
             }),
           ]
-        : [
-            new Paragraph({
-              alignment: AlignmentType.CENTER,
-              spacing: { before: 20, after: 40 },
-              children: [
-                new TextRun({ text: 'Version No: ', bold: true, size: 17, font: 'Calibri' }),
-                new TextRun({ text: '[ ][ ][ ][ ]   ', bold: true, size: 17, font: 'Consolas' }),
-                new TextRun({ text: 'Roll Number: ', bold: true, size: 17, font: 'Calibri' }),
-                new TextRun({ text: '[ ][ ][ ][ ][ ][ ]', bold: true, size: 17, font: 'Consolas' }),
-              ],
-            }),
-          ]),
+        : setBadge
+          ? [
+              new Table({
+                width: { size: 100, type: WidthType.PERCENTAGE },
+                layout: TableLayoutType.FIXED,
+                rows: [
+                  new TableRow({
+                    cantSplit: true,
+                    children: [
+                      new TableCell({
+                        width: { size: 78, type: WidthType.PERCENTAGE },
+                        verticalAlign: VerticalAlign.CENTER,
+                        borders: NO_CELL_BORDERS,
+                        margins: { top: 10, bottom: 20, left: 10, right: 30 },
+                        children: [
+                          new Paragraph({
+                            alignment: AlignmentType.CENTER,
+                            spacing: { before: 10, after: 20 },
+                            children: [
+                              new TextRun({ text: 'Version No: ', bold: true, size: 17, font: 'Calibri' }),
+                              new TextRun({ text: '[ ][ ][ ][ ]', bold: true, size: 17, font: 'Consolas' }),
+                            ],
+                          }),
+                          new Paragraph({
+                            alignment: AlignmentType.CENTER,
+                            spacing: { before: 0, after: 10 },
+                            children: [
+                              new TextRun({ text: 'Roll Number: ', bold: true, size: 17, font: 'Calibri' }),
+                              new TextRun({ text: '[ ][ ][ ][ ][ ][ ]', bold: true, size: 17, font: 'Consolas' }),
+                            ],
+                          }),
+                        ],
+                      }),
+                      new TableCell({
+                        width: { size: 22, type: WidthType.PERCENTAGE },
+                        verticalAlign: VerticalAlign.CENTER,
+                        shading: { type: ShadingType.CLEAR, color: 'auto', fill: '0F172A' },
+                        borders: {
+                          top: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                          bottom: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                          left: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                          right: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                        },
+                        margins: { top: 40, bottom: 40, left: 30, right: 30 },
+                        children: createSetBadgeParagraphs(setBadge.setLabel, setBadge.versionCode, true),
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ]
+          : [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 20, after: 40 },
+                children: [
+                  new TextRun({ text: 'Version No: ', bold: true, size: 17, font: 'Calibri' }),
+                  new TextRun({ text: '[ ][ ][ ][ ]   ', bold: true, size: 17, font: 'Consolas' }),
+                  new TextRun({ text: 'Roll Number: ', bold: true, size: 17, font: 'Calibri' }),
+                  new TextRun({ text: '[ ][ ][ ][ ][ ][ ]', bold: true, size: 17, font: 'Consolas' }),
+                ],
+              }),
+            ]),
       new Paragraph({
         alignment: AlignmentType.CENTER,
         spacing: { before: 40, after: 15 },
@@ -951,7 +1072,41 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
               bottom: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
             },
             margins: { top: 80, bottom: 80, left: 120, right: 120 },
-            children: headerParagraphs,
+            children: setBadge
+              ? [
+                  new Table({
+                    width: { size: 100, type: WidthType.PERCENTAGE },
+                    layout: TableLayoutType.FIXED,
+                    rows: [
+                      new TableRow({
+                        cantSplit: true,
+                        children: [
+                          new TableCell({
+                            width: { size: 82, type: WidthType.PERCENTAGE },
+                            verticalAlign: VerticalAlign.CENTER,
+                            borders: NO_CELL_BORDERS,
+                            margins: { top: 0, bottom: 0, left: 0, right: 60 },
+                            children: headerParagraphs,
+                          }),
+                          new TableCell({
+                            width: { size: 18, type: WidthType.PERCENTAGE },
+                            verticalAlign: VerticalAlign.CENTER,
+                            shading: { type: ShadingType.CLEAR, color: 'auto', fill: '0F172A' },
+                            borders: {
+                              top: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                              bottom: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                              left: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                              right: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                            },
+                            margins: { top: 55, bottom: 55, left: 40, right: 40 },
+                            children: createSetBadgeParagraphs(setBadge.setLabel, setBadge.versionCode, true),
+                          }),
+                        ],
+                      }),
+                    ],
+                  }),
+                ]
+              : headerParagraphs,
           }),
         ],
       }),
@@ -1245,12 +1400,13 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
     );
   } else {
     // Standard School Sheet Header
+    const stdTopChildren: Paragraph[] = [];
     if (customMonogramUrl.trim()) {
       const customLogoPara = createMonogramParagraph(50, 25);
-      if (customLogoPara) children.push(customLogoPara);
+      if (customLogoPara) stdTopChildren.push(customLogoPara);
     }
     if (schoolName.trim()) {
-      children.push(
+      stdTopChildren.push(
         new Paragraph({
           alignment: AlignmentType.CENTER,
           spacing: { before: 0, after: 30 },
@@ -1267,7 +1423,7 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
       );
     }
     if (examLabel.trim()) {
-      children.push(
+      stdTopChildren.push(
         new Paragraph({
           alignment: AlignmentType.CENTER,
           spacing: { before: 0, after: 40 },
@@ -1284,7 +1440,45 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
       );
     }
 
-    children.push(
+    if (setBadge && stdTopChildren.length > 0) {
+      children.push(
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          layout: TableLayoutType.FIXED,
+          rows: [
+            new TableRow({
+              cantSplit: true,
+              children: [
+                new TableCell({
+                  width: { size: 82, type: WidthType.PERCENTAGE },
+                  verticalAlign: VerticalAlign.CENTER,
+                  borders: NO_CELL_BORDERS,
+                  margins: { top: 0, bottom: 20, left: 0, right: 60 },
+                  children: stdTopChildren,
+                }),
+                new TableCell({
+                  width: { size: 18, type: WidthType.PERCENTAGE },
+                  verticalAlign: VerticalAlign.CENTER,
+                  shading: { type: ShadingType.CLEAR, color: 'auto', fill: '0F172A' },
+                  borders: {
+                    top: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                    bottom: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                    left: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                    right: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                  },
+                  margins: { top: 55, bottom: 55, left: 40, right: 40 },
+                  children: createSetBadgeParagraphs(setBadge.setLabel, setBadge.versionCode, true),
+                }),
+              ],
+            }),
+          ],
+        }),
+      );
+    } else if (stdTopChildren.length > 0) {
+      children.push(...stdTopChildren);
+    }
+
+    const stdMetaChildren: Paragraph[] = [
       new Paragraph({
         spacing: { before: 20, after: 20 },
         children: [
@@ -1297,9 +1491,6 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
           }),
         ],
       }),
-    );
-
-    children.push(
       new Paragraph({
         tabStops: [{ type: TabStopType.RIGHT, position: TabStopPosition.MAX }],
         spacing: { before: 0, after: 40 },
@@ -1320,9 +1511,6 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
           }),
         ],
       }),
-    );
-
-    children.push(
       new Paragraph({
         spacing: { before: 0, after: 60 },
         children: [
@@ -1334,7 +1522,45 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
           }),
         ],
       }),
-    );
+    ];
+
+    if (setBadge && stdTopChildren.length === 0) {
+      children.push(
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          layout: TableLayoutType.FIXED,
+          rows: [
+            new TableRow({
+              cantSplit: true,
+              children: [
+                new TableCell({
+                  width: { size: 82, type: WidthType.PERCENTAGE },
+                  verticalAlign: VerticalAlign.CENTER,
+                  borders: NO_CELL_BORDERS,
+                  margins: { top: 0, bottom: 0, left: 0, right: 60 },
+                  children: stdMetaChildren,
+                }),
+                new TableCell({
+                  width: { size: 18, type: WidthType.PERCENTAGE },
+                  verticalAlign: VerticalAlign.CENTER,
+                  shading: { type: ShadingType.CLEAR, color: 'auto', fill: '0F172A' },
+                  borders: {
+                    top: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                    bottom: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                    left: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                    right: { style: BorderStyle.SINGLE, size: 8, color: '0F172A' },
+                  },
+                  margins: { top: 55, bottom: 55, left: 40, right: 40 },
+                  children: createSetBadgeParagraphs(setBadge.setLabel, setBadge.versionCode, true),
+                }),
+              ],
+            }),
+          ],
+        }),
+      );
+    } else {
+      children.push(...stdMetaChildren);
+    }
 
     children.push(
       new Paragraph({
@@ -1373,7 +1599,7 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
           spacing: { before: 40, after: compactLayout ? 55 : 90 },
           children: [
             new TextRun({
-              text: `Q-${mcqQuestionNum}: Fill the relevant bubble for each part. Each part carries ${marksPerQuestionPhrase}.`,
+              text: `Q-${mcqQuestionNum}: Fill the relevant bubble for each part. Each part carries ${marksPerQuestionPhrase}.${negativeMarking ? ` (Negative Marking: −${negativeMarksPerWrong} per wrong answer)` : ''}`,
               bold: true,
               size: 19,
               color: '0F172A',
@@ -1426,7 +1652,7 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
           spacing: { before: 0, after: compactLayout ? 70 : 110 },
           children: [
             new TextRun({
-              text: `Q.${mcqQuestionNum} Fill the relevant bubble / circle against each question according to curriculum. Each part carries ${marksPerQuestionPhrase}.`,
+              text: `Q.${mcqQuestionNum} Fill the relevant bubble / circle against each question according to curriculum. Each part carries ${marksPerQuestionPhrase}.${negativeMarking ? ` (Negative Marking: −${negativeMarksPerWrong} per wrong answer)` : ''}`,
               bold: true,
               size: 18,
               color: '0F172A',
@@ -1944,6 +2170,109 @@ export async function exportPaperToWord(input: WordPaperExportInput): Promise<vo
       );
     }
   }
+}
+
+/**
+ * Generates a native, editable Microsoft Word (.docx) document matching
+ * the official FBISE / school question paper layout and optional answer key.
+ */
+export async function exportPaperToWord(input: WordPaperExportInput): Promise<void> {
+  const {
+    title,
+    board,
+    schoolName,
+    examLabel,
+    sessionLabel = 'SESSION 2026-2027',
+    formattedDate,
+    grade,
+    subject,
+    topic,
+    durationMinutes,
+    sectionATimeMinutes,
+    patternLabel = '',
+    marksPerQuestion,
+    totalMarks,
+    mcqTotalMarks,
+    shortTotalMarks,
+    longTotalMarks,
+    questions,
+    shortQuestions,
+    longQuestions,
+    shortChoiceNote,
+    longChoiceNote,
+    paperStyle,
+    paperSize,
+    compactLayout,
+    sideBySideOr,
+    twoColumnMcqs,
+    showOmrGrid,
+    showMonogram = true,
+    customMonogramUrl = '',
+    separateSectionA,
+    includeAnswerKey,
+  } = input;
+
+  const qFontSize = compactLayout ? 18 : 20;
+
+  const isApsacs = paperStyle === 'apsacs_official';
+  const isOfficial = paperStyle === 'fbise_official' || isApsacs;
+  const marksPerQuestionPhrase =
+    marksPerQuestion === 1
+      ? 'one mark'
+      : marksPerQuestion < 1
+        ? `${marksPerQuestion} mark`
+        : `${marksPerQuestion} marks`;
+  const mcqQuestionNum = questions.length > 0 ? 1 : 0;
+  const shortQuestionNum = shortQuestions.length > 0 ? mcqQuestionNum + 1 : 0;
+  const longStartNum = (shortQuestionNum || mcqQuestionNum) + 1;
+  const boardLevelCode = getBoardLevelCode(grade);
+  const resolvedSectionATime = estimateSectionATimeMinutes(
+    grade,
+    questions.length,
+    sectionATimeMinutes,
+  );
+  const subjectiveTotalMarks = Math.round((shortTotalMarks + longTotalMarks) * 100) / 100;
+  const resolvedSubjectiveTime =
+    questions.length > 0 && (shortQuestions.length > 0 || longQuestions.length > 0)
+      ? Math.max(15, durationMinutes - resolvedSectionATime)
+      : durationMinutes;
+  const hasShortOr = shortQuestions.some((q) => Boolean(q.orPrompt?.trim()));
+  const hasLongOr = longQuestions.some((q) => Boolean(q.orPrompt?.trim()));
+  const isRtlSubject = subject === 'Urdu' || subject === 'Islamiat';
+
+  const children: Array<Paragraph | Table> = [];
+
+  const monogramImg = showMonogram && (isApsacs || Boolean(customMonogramUrl.trim()))
+    ? await getMonogramForWordExport(customMonogramUrl)
+    : null;
+
+  appendHeaderAndMcqsToWord({
+    children,
+    title,
+    board,
+    schoolName,
+    examLabel,
+    sessionLabel,
+    formattedDate,
+    grade,
+    subject,
+    durationMinutes,
+    resolvedSectionATime,
+    patternLabel,
+    marksPerQuestion,
+    marksPerQuestionPhrase,
+    totalMarks,
+    mcqTotalMarks,
+    mcqQuestionNum,
+    questions,
+    hasSubjectiveSections: shortQuestions.length > 0 || longQuestions.length > 0,
+    paperStyle,
+    compactLayout,
+    twoColumnMcqs,
+    showOmrGrid,
+    customMonogramUrl,
+    monogramImg,
+  });
 
   // Subjective Part Header (Sections B & C)
   if (isOfficial && (shortQuestions.length > 0 || longQuestions.length > 0)) {
@@ -2979,7 +3308,9 @@ export interface FourMcqSetsWordInput {
   board: ExamBoard;
   schoolName: string;
   examLabel: string;
+  sessionLabel?: string;
   formattedDate: string;
+  patternLabel?: string;
   grade: GradeLevel;
   subject: SubjectName;
   durationMinutes: number;
@@ -2987,9 +3318,13 @@ export interface FourMcqSetsWordInput {
   negativeMarking?: boolean;
   negativeMarksPerWrong?: number;
   sets: GeneratedMcqSet[];
+  paperStyle?: 'fbise_official' | 'apsacs_official' | 'standard';
   paperSize: 'a4' | 'legal';
   compactLayout: boolean;
   twoColumnMcqs: boolean;
+  showOmrGrid?: boolean;
+  showMonogram?: boolean;
+  customMonogramUrl?: string;
   includeAnswerKey: boolean;
 }
 
@@ -2999,7 +3334,9 @@ export async function exportFourMcqSetsToWord(input: FourMcqSetsWordInput): Prom
     board,
     schoolName,
     examLabel,
+    sessionLabel = 'SESSION 2026-2027',
     formattedDate,
+    patternLabel = '',
     grade,
     subject,
     durationMinutes,
@@ -3007,21 +3344,31 @@ export async function exportFourMcqSetsToWord(input: FourMcqSetsWordInput): Prom
     negativeMarking = false,
     negativeMarksPerWrong = 1,
     sets,
+    paperStyle = board === 'punjab_ptb' ? 'standard' : 'fbise_official',
     paperSize,
     compactLayout,
     twoColumnMcqs,
+    showOmrGrid = true,
+    showMonogram = true,
+    customMonogramUrl = '',
     includeAnswerKey,
   } = input;
 
-  const isRtlSubject = subject === 'Urdu' || subject === 'Islamiat';
-  const boardHeader =
-    board === 'punjab_ptb'
-      ? `Punjab Board (BISE · PTB) — ${GRADE_LABELS[grade]}`
-      : `Federal Board (FBISE · NBF) — ${GRADE_LABELS[grade]}`;
+  const isApsacs = paperStyle === 'apsacs_official';
+  const marksPerQuestionPhrase =
+    marksPerQuestion === 1
+      ? 'one mark'
+      : marksPerQuestion < 1
+        ? `${marksPerQuestion} mark`
+        : `${marksPerQuestion} marks`;
 
   const firstCount = sets[0]?.questions.length ?? 0;
   const mcqTotalMarks = Math.round(firstCount * marksPerQuestion * 100) / 100;
   const children: Array<Paragraph | Table> = [];
+
+  const monogramImg = showMonogram && (isApsacs || Boolean(customMonogramUrl.trim()))
+    ? await getMonogramForWordExport(customMonogramUrl)
+    : null;
 
   const gridBorder = { style: BorderStyle.SINGLE, size: 6, color: '64748B' };
   const boxBorders = {
@@ -3036,317 +3383,63 @@ export async function exportFourMcqSetsToWord(input: FourMcqSetsWordInput): Prom
       children.push(new Paragraph({ children: [new PageBreak()] }));
     }
 
-    // Header Card Table: Paper Info Left | SET Badge Right
-    children.push(
-      new Table({
-        width: { size: 100, type: WidthType.PERCENTAGE },
-        layout: TableLayoutType.FIXED,
-        rows: [
-          new TableRow({
-            cantSplit: true,
-            children: [
-              new TableCell({
-                width: { size: 78, type: WidthType.PERCENTAGE },
-                borders: {
-                  top: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-                  bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-                  left: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-                  right: NO_CELL_BORDERS.right,
-                },
-                margins: { top: 80, bottom: 80, left: 120, right: 80 },
-                children: [
-                  ...(schoolName.trim()
-                    ? [
-                        new Paragraph({
-                          spacing: { before: 0, after: 20 },
-                          children: [
-                            new TextRun({
-                              text: schoolName.trim().toUpperCase(),
-                              bold: true,
-                              size: 23,
-                              color: '0F172A',
-                              font: 'Calibri',
-                            }),
-                          ],
-                        }),
-                      ]
-                    : []),
-                  new Paragraph({
-                    spacing: { before: 0, after: 20 },
-                    children: [
-                      new TextRun({
-                        text: `${boardHeader} · ${subject}${examLabel.trim() ? ` · ${examLabel.trim()}` : ''}`,
-                        bold: true,
-                        size: 19,
-                        color: '334155',
-                        font: 'Calibri',
-                      }),
-                    ],
-                  }),
-                  new Paragraph({
-                    spacing: { before: 0, after: 20 },
-                    children: [
-                      new TextRun({
-                        text: title.trim() || `${grade} ${subject} Objective MCQs`,
-                        bold: true,
-                        size: 22,
-                        color: '0F172A',
-                        font: 'Calibri',
-                      }),
-                    ],
-                  }),
-                  new Paragraph({
-                    spacing: { before: 0, after: 0 },
-                    children: [
-                      new TextRun({
-                        text: `MCQs: ${setItem.questions.length}   ·   Total Marks: ${mcqTotalMarks}   ·   Time: ${durationMinutes} Min${formattedDate ? `   ·   Date: ${formattedDate}` : ''}${negativeMarking ? `   ·   Negative: -${negativeMarksPerWrong}/Wrong` : ''}`,
-                        size: 17,
-                        color: '475569',
-                        font: 'Calibri',
-                      }),
-                    ],
-                  }),
-                ],
-              }),
-              new TableCell({
-                width: { size: 22, type: WidthType.PERCENTAGE },
-                verticalAlign: VerticalAlign.CENTER,
-                shading: { type: ShadingType.CLEAR, color: 'auto', fill: '0F172A' },
-                borders: {
-                  top: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-                  bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-                  left: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-                  right: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-                },
-                margins: { top: 80, bottom: 80, left: 80, right: 80 },
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    spacing: { before: 0, after: 20 },
-                    children: [
-                      new TextRun({
-                        text: 'PAPER SET',
-                        bold: true,
-                        size: 16,
-                        color: 'CBD5E1',
-                        font: 'Calibri',
-                      }),
-                    ],
-                  }),
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    spacing: { before: 0, after: 20 },
-                    children: [
-                      new TextRun({
-                        text: `SET ${setItem.setLabel}`,
-                        bold: true,
-                        size: 36,
-                        color: 'FFFFFF',
-                        font: 'Calibri',
-                      }),
-                    ],
-                  }),
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    spacing: { before: 0, after: 0 },
-                    children: [
-                      new TextRun({
-                        text: `Ver: ${setItem.versionCode}`,
-                        size: 15,
-                        color: 'E2E8F0',
-                        font: 'Calibri',
-                      }),
-                    ],
-                  }),
-                ],
-              }),
-            ],
-          }),
-        ],
-      }),
-    );
+    appendHeaderAndMcqsToWord({
+      children,
+      title: title.trim() || `${grade} ${subject} Objective MCQs`,
+      board,
+      schoolName,
+      examLabel,
+      sessionLabel,
+      formattedDate,
+      grade,
+      subject,
+      durationMinutes,
+      resolvedSectionATime: durationMinutes,
+      patternLabel,
+      marksPerQuestion,
+      marksPerQuestionPhrase,
+      totalMarks: mcqTotalMarks,
+      mcqTotalMarks,
+      mcqQuestionNum: 1,
+      questions: setItem.questions,
+      hasSubjectiveSections: false,
+      paperStyle,
+      compactLayout,
+      twoColumnMcqs,
+      showOmrGrid,
+      customMonogramUrl,
+      monogramImg,
+      negativeMarking,
+      negativeMarksPerWrong,
+      setBadge: {
+        setLabel: setItem.setLabel,
+        versionCode: setItem.versionCode,
+      },
+    });
 
     children.push(
       new Paragraph({
-        spacing: { before: 70, after: 80 },
+        tabStops: [{ type: TabStopType.RIGHT, position: TabStopPosition.MAX }],
+        border: { top: { style: BorderStyle.SINGLE, size: 6, color: '64748B' } },
+        spacing: { before: 140, after: 40 },
         children: [
           new TextRun({
-            text: `Student Name: ______________________________   Roll No.: ______________   Paper Code: SET-${setItem.setLabel}`,
-            size: 18,
+            text: `*** END OF PAPER (SET ${setItem.setLabel}) ***`,
             bold: true,
-            color: '1E293B',
-            font: 'Calibri',
-          }),
-        ],
-      }),
-    );
-
-    children.push(
-      createSectionBanner(
-        `Section A — Multiple Choice Questions (SET ${setItem.setLabel})`,
-        `${setItem.questions.length} × ${marksPerQuestion} = ${mcqTotalMarks} Marks`,
-        true,
-      ),
-    );
-
-    children.push(
-      new Paragraph({
-        spacing: { before: 50, after: 60 },
-        children: [
-          new TextRun({
-            text: `Note: Tick / fill the correct option (A, B, C, or D). Write Set Code "${setItem.setLabel}" clearly on your answer sheet.`,
-            italics: true,
             size: 17,
-            color: '334155',
+            color: '475569',
+            font: 'Calibri',
+          }),
+          new TextRun({
+            text: '\tDeveloped by Muhammad Asim Khan · 03165552001',
+            bold: true,
+            size: 17,
+            color: '0F172A',
             font: 'Calibri',
           }),
         ],
       }),
     );
-
-    if (twoColumnMcqs) {
-      const colRows: TableRow[] = [];
-      for (let i = 0; i < setItem.questions.length; i += 2) {
-        const pair = [setItem.questions[i], setItem.questions[i + 1]];
-        const rowCells = pair.map((q, colIdx) => {
-          const qNum = i + colIdx + 1;
-          if (!q) {
-            return new TableCell({
-              width: { size: 50, type: WidthType.PERCENTAGE },
-              borders: NO_CELL_BORDERS,
-              children: [new Paragraph({ text: '' })],
-            });
-          }
-          const cellRtl =
-            isRtlSubject || hasRtlScript(q.prompt) || q.options.some((o) => hasRtlScript(o));
-          return new TableCell({
-            width: { size: 50, type: WidthType.PERCENTAGE },
-            borders: NO_CELL_BORDERS,
-            margins: { top: compactLayout ? 25 : 45, bottom: compactLayout ? 25 : 45, left: 40, right: 80 },
-            children: [
-              new Paragraph({
-                bidirectional: cellRtl,
-                alignment: cellRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-                spacing: { before: 0, after: 18 },
-                children: [
-                  new TextRun({
-                    text: `${qNum}. `,
-                    bold: true,
-                    size: compactLayout ? 17 : 19,
-                    color: '0F172A',
-                    font: 'Calibri',
-                  }),
-                  new TextRun({
-                    text: q.prompt,
-                    bold: true,
-                    size: compactLayout ? 17 : 19,
-                    color: '0F172A',
-                    font: 'Calibri',
-                  }),
-                ],
-              }),
-              new Paragraph({
-                bidirectional: cellRtl,
-                alignment: cellRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-                indent: { left: convertInchesToTwip(0.14) },
-                spacing: { before: 0, after: 10 },
-                children: [
-                  new TextRun({
-                    text: `(A) ${q.options[0] ?? ''}    (B) ${q.options[1] ?? ''}`,
-                    size: compactLayout ? 16 : 18,
-                    color: '334155',
-                    font: 'Calibri',
-                  }),
-                ],
-              }),
-              new Paragraph({
-                bidirectional: cellRtl,
-                alignment: cellRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-                indent: { left: convertInchesToTwip(0.14) },
-                spacing: { before: 0, after: 0 },
-                children: [
-                  new TextRun({
-                    text: `(C) ${q.options[2] ?? ''}    (D) ${q.options[3] ?? ''}`,
-                    size: compactLayout ? 16 : 18,
-                    color: '334155',
-                    font: 'Calibri',
-                  }),
-                ],
-              }),
-            ],
-          });
-        });
-        colRows.push(new TableRow({ cantSplit: true, children: rowCells }));
-      }
-      children.push(
-        new Table({
-          width: { size: 100, type: WidthType.PERCENTAGE },
-          layout: TableLayoutType.FIXED,
-          rows: colRows,
-        }),
-      );
-    } else {
-      setItem.questions.forEach((q, idx) => {
-        const rowRtl =
-          isRtlSubject || hasRtlScript(q.prompt) || q.options.some((o) => hasRtlScript(o));
-        children.push(
-          new Paragraph({
-            bidirectional: rowRtl,
-            alignment: rowRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-            keepNext: true,
-            spacing: { before: compactLayout ? 35 : 70, after: 15 },
-            children: [
-              new TextRun({
-                text: `${idx + 1}. `,
-                bold: true,
-                size: compactLayout ? 18 : 20,
-                color: '0F172A',
-                font: 'Calibri',
-              }),
-              new TextRun({
-                text: q.prompt,
-                bold: true,
-                size: compactLayout ? 18 : 20,
-                color: '0F172A',
-                font: 'Calibri',
-              }),
-            ],
-          }),
-        );
-        children.push(
-          new Paragraph({
-            bidirectional: rowRtl,
-            alignment: rowRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-            indent: { left: convertInchesToTwip(0.22) },
-            spacing: { before: 0, after: 10 },
-            children: [
-              new TextRun({
-                text: `(A) ${q.options[0] ?? ''}     (B) ${q.options[1] ?? ''}`,
-                size: compactLayout ? 17 : 19,
-                color: '334155',
-                font: 'Calibri',
-              }),
-            ],
-          }),
-        );
-        children.push(
-          new Paragraph({
-            bidirectional: rowRtl,
-            alignment: rowRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-            indent: { left: convertInchesToTwip(0.22) },
-            spacing: { before: 0, after: compactLayout ? 20 : 40 },
-            children: [
-              new TextRun({
-                text: `(C) ${q.options[2] ?? ''}     (D) ${q.options[3] ?? ''}`,
-                size: compactLayout ? 17 : 19,
-                color: '334155',
-                font: 'Calibri',
-              }),
-            ],
-          }),
-        );
-      });
-    }
   });
 
   if (includeAnswerKey && firstCount > 0) {

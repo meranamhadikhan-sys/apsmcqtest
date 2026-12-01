@@ -2425,6 +2425,7 @@ export function TestGeneratorPanel({
           schoolName={schoolName.trim()}
           examLabel={examLabel.trim()}
           paperDate={paperDate.trim()}
+          patternLabel={patternLabel}
           grade={grade}
           subject={subject}
           durationMinutes={sectionATimeMinutes || durationMinutes}
@@ -2432,6 +2433,7 @@ export function TestGeneratorPanel({
           negativeMarking={negativeMarking}
           negativeMarksPerWrong={negativeMarking ? negativeMarksPerWrong : 0}
           questions={questions}
+          defaultPaperStyle={paperHeaderStyle}
           onExportAction={(format, exportedTitle) => {
             if (creatorRole !== 'teacher') return;
             const teacherEmail = firebaseUser?.email || userProfile?.email || '';

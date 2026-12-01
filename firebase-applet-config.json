@@ -1,10 +1,12 @@
 {
-  "projectId": "mcqtest-68025",
-  "appId": "1:1087344641670:web:ac3f448b3729fbc668f307",
-  "apiKey": "AIzaSyCIZfuYi6rSW3A2w03j8LdHCQCdZD5C7RU",
-  "authDomain": "mcqtest-68025.firebaseapp.com",
-  "firestoreDatabaseId": "(default)",
-  "storageBucket": "mcqtest-68025.firebasestorage.app",
-  "messagingSenderId": "1087344641670",
-  "measurementId": "G-LE10794B50"
+  "projectId": "cool-spark-l01dl",
+  "appId": "1:990865224858:web:90a5cc96bd8d00a3a11b23",
+  "apiKey": "AIzaSyDv5c_m2n_VXfQ4Tmr784Y-d20NXurM8B8",
+  "authDomain": "cool-spark-l01dl.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-f386f871-053a-4afb-bab0-60367ef20f31",
+  "storageBucket": "cool-spark-l01dl.firebasestorage.app",
+  "messagingSenderId": "990865224858",
+  "measurementId": "",
+  "oAuthClientId": "990865224858-kfqvg5e5s7gfe6b7daonlhdcve6k0blm.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
 }

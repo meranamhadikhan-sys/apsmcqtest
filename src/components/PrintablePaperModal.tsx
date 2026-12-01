@@ -1779,7 +1779,9 @@ export function PrintablePaperModal({
           board={board}
           schoolName={editSchoolName.trim()}
           examLabel={editExamLabel.trim()}
+          sessionLabel={editSessionLabel.trim()}
           paperDate={editPaperDate.trim()}
+          patternLabel={patternLabel}
           grade={grade}
           subject={subject}
           durationMinutes={resolvedSectionATime}
@@ -1787,6 +1789,13 @@ export function PrintablePaperModal({
           negativeMarking={negativeMarking}
           negativeMarksPerWrong={negativeMarking ? negativeMarksPerWrong : 0}
           questions={questions}
+          defaultPaperStyle="apsacs_official"
+          initialCompactLayout={compactLayout}
+          initialPaperSize="a4"
+          initialTwoColumnMcqs={false}
+          initialShowOmrGrid={true}
+          initialShowMonogram={true}
+          initialCustomMonogramUrl={customMonogramUrl}
           onExportAction={onExportAction}
           onClose={() => setShowFourSetsModal(false)}
         />

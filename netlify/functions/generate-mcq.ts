@@ -53,40 +53,13 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-const NETLIFY_DEADLINE_MS = 8200;
-
-class FunctionTimeoutError extends Error {
-  constructor() {
-    super('Generation timed out before Netlify 10-second limit.');
-    this.name = 'FunctionTimeoutError';
-  }
-}
-
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new FunctionTimeoutError()), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
-}
-
 export default async function handler(req: Request): Promise<Response> {
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405);
   }
 
-  const startedAt = Date.now();
-
   try {
-    const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
+    const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       return jsonResponse({ error: 'GEMINI_API_KEY is not configured on Netlify.' }, 500);
     }
@@ -199,7 +172,7 @@ export default async function handler(req: Request): Promise<Response> {
       : 'Federal Board (FBISE / NBF)';
 
     const nbfChaptersClause =
-      rawSelectedChapters.length === 0 && rawSyllabusChapters.length > 0
+      rawSyllabusChapters.length > 0
         ? `Official ${boardShortName} Units for ${grade} ${subject} (use ONLY these units): ${rawSyllabusChapters.join(' | ')}.`
         : '';
 
@@ -319,203 +292,150 @@ export default async function handler(req: Request): Promise<Response> {
     const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
     let response;
     let lastApiErr: unknown = null;
-    let timedOut = false;
-
     for (const modelName of modelsToTry) {
-      const remainingMs = NETLIFY_DEADLINE_MS - (Date.now() - startedAt);
-      if (remainingMs < 1500) {
-        timedOut = true;
-        break;
-      }
-
       try {
-        response = await withTimeout(
-          ai.models.generateContent({
-            model: modelName,
-            contents: prompt,
-            config: {
-              ...(modelName === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  suggestedTitle: {
-                    type: Type.STRING,
-                    description: 'Concise descriptive assessment title (max 100 characters).',
-                  },
-                  questions: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        prompt: {
-                          type: Type.STRING,
-                          description: 'The MCQ stem.',
-                        },
-                        options: {
-                          type: Type.ARRAY,
-                          items: { type: Type.STRING },
-                          description: 'Exactly 4 answer choices.',
-                        },
-                        correctIndex: {
-                          type: Type.INTEGER,
-                          description: 'Zero-based index (0 to 3) of the correct option.',
-                        },
-                        explanation: {
-                          type: Type.STRING,
-                          description: 'Crisp 1-sentence academic explanation (max 25 words).',
-                        },
-                        topicTag: {
-                          type: Type.STRING,
-                          description: 'Chapter or topic name.',
-                        },
+        response = await ai.models.generateContent({
+          model: modelName,
+          contents: prompt,
+          config: {
+            ...(modelName === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                suggestedTitle: {
+                  type: Type.STRING,
+                  description: 'Concise descriptive assessment title (max 100 characters).',
+                },
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      prompt: {
+                        type: Type.STRING,
+                        description: 'The MCQ stem.',
                       },
-                      required: ['prompt', 'options', 'correctIndex', 'explanation', 'topicTag'],
-                    },
-                  },
-                  shortQuestions: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        prompt: {
-                          type: Type.STRING,
-                          description: 'Short answer question prompt.',
-                        },
-                        suggestedAnswer: {
-                          type: Type.STRING,
-                          description: 'Concise 2-4 line marking-scheme answer.',
-                        },
-                        ...(includeShortOr
-                          ? {
-                              orPrompt: {
-                                type: Type.STRING,
-                                description: 'Distinct alternative OR short question prompt.',
-                              },
-                              orSuggestedAnswer: {
-                                type: Type.STRING,
-                                description: 'Concise 2-4 line marking-scheme answer for the OR prompt.',
-                              },
-                            }
-                          : {}),
-                        topicTag: {
-                          type: Type.STRING,
-                          description: 'Chapter or topic name.',
-                        },
+                      options: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description: 'Exactly 4 answer choices.',
                       },
-                      required: includeShortOr
-                        ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
-                        : ['prompt', 'suggestedAnswer', 'topicTag'],
-                    },
-                  },
-                  longQuestions: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        prompt: {
-                          type: Type.STRING,
-                          description: 'Long / descriptive question prompt.',
-                        },
-                        suggestedAnswer: {
-                          type: Type.STRING,
-                          description: 'Concise structured key points / solution outline.',
-                        },
-                        ...(includeLongOr
-                          ? {
-                              orPrompt: {
-                                type: Type.STRING,
-                                description: 'Distinct alternative OR long/descriptive question prompt.',
-                              },
-                              orSuggestedAnswer: {
-                                type: Type.STRING,
-                                description: 'Concise structured key points for the OR prompt.',
-                              },
-                            }
-                          : {}),
-                        topicTag: {
-                          type: Type.STRING,
-                          description: 'Chapter or topic name.',
-                        },
+                      correctIndex: {
+                        type: Type.INTEGER,
+                        description: 'Zero-based index (0 to 3) of the correct option.',
                       },
-                      required: includeLongOr
-                        ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
-                        : ['prompt', 'suggestedAnswer', 'topicTag'],
+                      explanation: {
+                        type: Type.STRING,
+                        description: 'Brief academic explanation for the correct answer.',
+                      },
+                      topicTag: {
+                        type: Type.STRING,
+                        description: 'Chapter or topic name.',
+                      },
                     },
+                    required: ['prompt', 'options', 'correctIndex', 'explanation', 'topicTag'],
                   },
                 },
-                required: ['suggestedTitle', 'questions', 'shortQuestions', 'longQuestions'],
+                shortQuestions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      prompt: {
+                        type: Type.STRING,
+                        description: 'Short answer question prompt.',
+                      },
+                      suggestedAnswer: {
+                        type: Type.STRING,
+                        description: 'Concise model answer / rubric (3-5 lines).',
+                      },
+                      ...(includeShortOr
+                        ? {
+                            orPrompt: {
+                              type: Type.STRING,
+                              description: 'Distinct alternative OR short question prompt.',
+                            },
+                            orSuggestedAnswer: {
+                              type: Type.STRING,
+                              description: 'Concise model answer for the OR alternative short question.',
+                            },
+                          }
+                        : {}),
+                      topicTag: {
+                        type: Type.STRING,
+                        description: 'Chapter or topic name.',
+                      },
+                    },
+                    required: includeShortOr
+                      ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
+                      : ['prompt', 'suggestedAnswer', 'topicTag'],
+                  },
+                },
+                longQuestions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      prompt: {
+                        type: Type.STRING,
+                        description: 'Long / descriptive question prompt.',
+                      },
+                      suggestedAnswer: {
+                        type: Type.STRING,
+                        description: 'Structured key points / solution outline.',
+                      },
+                      ...(includeLongOr
+                        ? {
+                            orPrompt: {
+                              type: Type.STRING,
+                              description: 'Distinct alternative OR long/descriptive question prompt.',
+                            },
+                            orSuggestedAnswer: {
+                              type: Type.STRING,
+                              description: 'Structured key points for the OR alternative long question.',
+                            },
+                          }
+                        : {}),
+                      topicTag: {
+                        type: Type.STRING,
+                        description: 'Chapter or topic name.',
+                      },
+                    },
+                    required: includeLongOr
+                      ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
+                      : ['prompt', 'suggestedAnswer', 'topicTag'],
+                  },
+                },
               },
+              required: ['suggestedTitle', 'questions', 'shortQuestions', 'longQuestions'],
             },
-          }),
-          remainingMs,
-        );
+          },
+        });
         if (response) break;
       } catch (apiErr) {
-        if (apiErr instanceof FunctionTimeoutError) {
-          timedOut = true;
-          break;
-        }
         lastApiErr = apiErr;
         const msg = apiErr instanceof Error ? apiErr.message : String(apiErr);
         const isQuotaOrRate =
           msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota');
         const isTransient =
           msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand');
-        const isModelNotFound = msg.includes('404') || msg.includes('NOT_FOUND');
-        if (isQuotaOrRate || isTransient || isModelNotFound) {
+        if (isQuotaOrRate || isTransient) {
           continue;
-        }
-        if (
-          msg.includes('API_KEY_INVALID') ||
-          msg.includes('API key not valid') ||
-          msg.includes('PERMISSION_DENIED') ||
-          msg.includes('403')
-        ) {
-          return jsonResponse(
-            {
-              error:
-                'GEMINI_API_KEY on Netlify appears invalid or lacks permission. Please verify your Gemini API key in Netlify Environment variables and redeploy.',
-            },
-            403,
-          );
         }
         throw apiErr;
       }
     }
-
-    if (timedOut && !response) {
-      return jsonResponse(
-        {
-          error:
-            'AI batch exceeded Netlify 10-second limit; automatically retrying with a smaller batch.',
-        },
-        504,
-      );
-    }
-
     if (!response) {
       const lastMsg = lastApiErr instanceof Error ? lastApiErr.message : String(lastApiErr ?? '');
-      const safeDetail = lastMsg
-        .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[KEY]')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 160);
       if (lastMsg.includes('429') || lastMsg.includes('RESOURCE_EXHAUSTED') || lastMsg.includes('quota')) {
-        const isZeroQuota = /limit\s*[:=]\s*['"]?0\b/i.test(lastMsg);
-        const isDailyLimit = /perday|per_day|daily/i.test(lastMsg);
-        const reasonSuffix = safeDetail ? ` (${safeDetail})` : '';
         return jsonResponse(
           {
-            quotaScope: isZeroQuota || isDailyLimit ? 'daily' : 'minute',
-            error: isZeroQuota
-              ? `This API key has 0 Gemini quota on its Google project (make sure GEMINI_API_KEY in Netlify is a Google AI Studio key from aistudio.google.com/apikey, NOT a Firebase key).${reasonSuffix}`
-              : isDailyLimit
-                ? `Daily AI free-tier request limit reached for today on this API key. Please wait for daily reset or update GEMINI_API_KEY in Netlify Environment variables.${reasonSuffix}`
-                : `AI per-minute rate limit reached temporarily. Please wait 30–60 seconds and try again.${reasonSuffix}`,
+            error:
+              'Daily AI free-tier request limit reached temporarily. Please wait a little while and try again, or add questions manually below.',
           },
           429,
         );
@@ -534,12 +454,7 @@ export default async function handler(req: Request): Promise<Response> {
       return jsonResponse({ error: 'Model returned an empty response.' }, 502);
     }
 
-    const cleanedText = rawText
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-
-    let parsed: {
+    const parsed = JSON.parse(rawText) as {
       suggestedTitle?: string;
       questions?: Array<{
         prompt?: string;
@@ -563,11 +478,6 @@ export default async function handler(req: Request): Promise<Response> {
         topicTag?: string;
       }>;
     };
-    try {
-      parsed = JSON.parse(cleanedText) as typeof parsed;
-    } catch {
-      return jsonResponse({ error: 'AI returned incomplete JSON. Retrying batch...' }, 502);
-    }
 
     const sanitizedQuestions: GeneratedQuestion[] = questionCount > 0
       ? (parsed.questions ?? [])
