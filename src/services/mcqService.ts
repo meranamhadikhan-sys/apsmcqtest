@@ -91,7 +91,12 @@ async function requestGenerateEndpoint(
       kind: 'json';
       status: number;
       ok: boolean;
-      data: GenerateMCQResponse & { error?: string; errorMessage?: string; quotaScope?: string };
+      data: GenerateMCQResponse & {
+        error?: string;
+        errorMessage?: string;
+        quotaScope?: string;
+        retryAfterSeconds?: number;
+      };
     }
   | { kind: 'html'; status: number }
 > {
@@ -128,12 +133,20 @@ async function requestGenerateEndpoint(
     return { kind: 'html', status: response.status };
   }
 
-  let parsed: (GenerateMCQResponse & { error?: string; errorMessage?: string; quotaScope?: string }) | null = null;
+  let parsed:
+    | (GenerateMCQResponse & {
+        error?: string;
+        errorMessage?: string;
+        quotaScope?: string;
+        retryAfterSeconds?: number;
+      })
+    | null = null;
   try {
     parsed = JSON.parse(rawText) as GenerateMCQResponse & {
       error?: string;
       errorMessage?: string;
       quotaScope?: string;
+      retryAfterSeconds?: number;
     };
   } catch {
     const err = new Error(
@@ -204,10 +217,18 @@ async function executeSingleGenerateCall(
     const err = new Error(serverMsg || fallbackMsg) as Error & {
       status?: number;
       quotaScope?: string;
+      retryAfterSeconds?: number;
     };
     err.status = result.status;
     if (typeof result.data.quotaScope === 'string') {
       err.quotaScope = result.data.quotaScope;
+    }
+    if (
+      typeof result.data.retryAfterSeconds === 'number' &&
+      Number.isFinite(result.data.retryAfterSeconds) &&
+      result.data.retryAfterSeconds > 0
+    ) {
+      err.retryAfterSeconds = result.data.retryAfterSeconds;
     }
     throw err;
   }
@@ -231,6 +252,7 @@ function isRetryableTimeoutError(err: unknown): boolean {
     msg.includes('504') ||
     msg.includes('timed out') ||
     msg.includes('timeout') ||
+    msg.includes('incomplete json') ||
     msg.includes('failed to fetch')
   );
 }
@@ -240,8 +262,18 @@ function isRetryableRateLimitError(err: unknown): boolean {
   const quotaScope = (err as { quotaScope?: string } | null)?.quotaScope;
   if (status !== 429) return false;
   if (quotaScope === 'daily') return false;
+  if (quotaScope === 'minute') return true;
   const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
-  return !msg.includes('daily');
+  return !msg.includes('daily ai free-tier') && !msg.includes('0 free gemini quota') && !msg.includes('per_day');
+}
+
+function computeRateLimitWaitMs(err: unknown, retryAttempt: number): number {
+  const retryAfter = (err as { retryAfterSeconds?: number } | null)?.retryAfterSeconds;
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.min(Math.max((retryAfter + 2) * 1000, 6000), 40000);
+  }
+  const schedule = [7000, 14000, 22000, 30000];
+  return schedule[Math.min(Math.max(retryAttempt, 0), schedule.length - 1)];
 }
 
 export async function generateMCQsFromServer(
@@ -273,35 +305,37 @@ export async function generateMCQsFromServer(
   if (canRunSingleFastCall) {
     const isSingleItem =
       totalRequestedMcqs <= 1 && totalRequestedShort <= 1 && totalRequestedLong <= 1;
-    try {
-      return await executeSingleGenerateCall({
-        ...req,
-        questionCount: totalRequestedMcqs,
-        shortQuestionCount: totalRequestedShort,
-        longQuestionCount: totalRequestedLong,
-      });
-    } catch (err) {
-      if (isRetryableRateLimitError(err)) {
-        onProgress?.(0, Math.max(1, totalRequestedMcqs + totalRequestedShort + totalRequestedLong), 'AI rate-limit pause — retrying in 5s...');
-        await new Promise((r) => setTimeout(r, 5000));
+    let fastRlRetries = 0;
+    let fastTimeoutRetries = 0;
+    while (true) {
+      try {
         return await executeSingleGenerateCall({
           ...req,
           questionCount: totalRequestedMcqs,
           shortQuestionCount: totalRequestedShort,
           longQuestionCount: totalRequestedLong,
         });
-      }
-      if (!isRetryableTimeoutError(err)) {
-        throw err;
-      }
-      if (isSingleItem) {
-        await new Promise((r) => setTimeout(r, 600));
-        return await executeSingleGenerateCall({
-          ...req,
-          questionCount: totalRequestedMcqs,
-          shortQuestionCount: totalRequestedShort,
-          longQuestionCount: totalRequestedLong,
-        });
+      } catch (err) {
+        if (isRetryableRateLimitError(err) && fastRlRetries < 3) {
+          const waitMs = computeRateLimitWaitMs(err, fastRlRetries);
+          fastRlRetries += 1;
+          onProgress?.(
+            0,
+            Math.max(1, totalRequestedMcqs + totalRequestedShort + totalRequestedLong),
+            `AI rate-limit pause — retrying in ${Math.round(waitMs / 1000)}s...`,
+          );
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        if (isRetryableTimeoutError(err) && isSingleItem && fastTimeoutRetries < 2) {
+          fastTimeoutRetries += 1;
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        if (!isRetryableTimeoutError(err) || isSingleItem) {
+          throw err;
+        }
+        break;
       }
     }
   }
@@ -311,22 +345,34 @@ export async function generateMCQsFromServer(
   const collectedLong: SubjectiveQuestion[] = [];
   let suggestedTitle = '';
 
+  const initialShortBatch = includeShortOr ? 3 : 5;
+  const initialLongBatch = includeLongOr ? 1 : 2;
+  const initialMcqBatch = 8;
+  const estimatedBatches =
+    (totalRequestedShort > 0 ? Math.ceil(totalRequestedShort / initialShortBatch) : 0) +
+    (totalRequestedLong > 0 ? Math.ceil(totalRequestedLong / initialLongBatch) : 0) +
+    (requestedGeneralMcqs > 0 ? Math.ceil(requestedGeneralMcqs / initialMcqBatch) : 0) +
+    scenarioSetsCount;
+  // Pace large papers cleanly below free-tier 15 RPM while keeping small/medium papers snappy
+  const interBatchDelayMs =
+    estimatedBatches >= 10 ? 1350 : estimatedBatches >= 5 ? 750 : 350;
+
   // 1. Generate Short Questions in Netlify-safe batches (well within 10s limit)
   if (totalRequestedShort > 0) {
-    let shortBatchSize = includeShortOr ? 2 : 4;
+    let shortBatchSize = initialShortBatch;
     let shortRemaining = totalRequestedShort;
     let shortBatchIdx = 0;
     let sameSizeRetries = 0;
     let rateLimitRetries = 0;
 
-    while (shortRemaining > 0 && shortBatchIdx < 40) {
+    while (shortRemaining > 0 && shortBatchIdx < 50) {
       if (shortBatchIdx > 0 && sameSizeRetries === 0 && rateLimitRetries === 0) {
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, interBatchDelayMs));
       }
       const chunkShort = Math.min(shortRemaining, shortBatchSize);
       const avoidShortPrompts = collectedShort
-        .slice(-40)
-        .flatMap((q) => [q.prompt.slice(0, 100), ...(q.orPrompt ? [q.orPrompt.slice(0, 100)] : [])]);
+        .slice(-30)
+        .flatMap((q) => [q.prompt.slice(0, 75), ...(q.orPrompt ? [q.orPrompt.slice(0, 75)] : [])]);
 
       let shortRes: GenerateMCQResponse;
       try {
@@ -340,15 +386,16 @@ export async function generateMCQsFromServer(
         sameSizeRetries = 0;
         rateLimitRetries = 0;
       } catch (err) {
-        if (isRetryableRateLimitError(err) && rateLimitRetries < 2) {
+        if (isRetryableRateLimitError(err) && rateLimitRetries < 4) {
+          const waitMs = computeRateLimitWaitMs(err, rateLimitRetries);
           rateLimitRetries += 1;
           shortBatchIdx += 1;
           onProgress?.(
             Math.min(collectedShort.length, totalRequestedShort),
             totalRequestedShort,
-            'AI rate-limit pause — resuming Short Qs in 5s...',
+            `Rate-limit cooldown (${Math.round(waitMs / 1000)}s) — Short Qs ${collectedShort.length}/${totalRequestedShort}...`,
           );
-          await new Promise((r) => setTimeout(r, 5000));
+          await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
         if (isRetryableTimeoutError(err)) {
@@ -358,10 +405,10 @@ export async function generateMCQsFromServer(
             shortBatchIdx += 1;
             continue;
           }
-          if (sameSizeRetries < 2) {
+          if (sameSizeRetries < 3) {
             sameSizeRetries += 1;
             shortBatchIdx += 1;
-            await new Promise((r) => setTimeout(r, 700));
+            await new Promise((r) => setTimeout(r, 800));
             continue;
           }
         }
@@ -392,15 +439,15 @@ export async function generateMCQsFromServer(
 
   // 2. Generate Long Questions in Netlify-safe batches (1-2 per call to avoid 10s timeout)
   if (totalRequestedLong > 0) {
-    let longBatchSize = includeLongOr ? 1 : 2;
+    let longBatchSize = initialLongBatch;
     let longRemaining = totalRequestedLong;
     let longBatchIdx = 0;
     let sameSizeRetries = 0;
     let rateLimitRetries = 0;
 
-    while (longRemaining > 0 && longBatchIdx < 30) {
+    while (longRemaining > 0 && longBatchIdx < 40) {
       if ((longBatchIdx > 0 || collectedShort.length > 0) && sameSizeRetries === 0 && rateLimitRetries === 0) {
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, interBatchDelayMs));
       }
       const chunkLong = Math.min(longRemaining, longBatchSize);
       const startIdx = collectedLong.length;
@@ -408,8 +455,8 @@ export async function generateMCQsFromServer(
         ? req.longMarksList.slice(startIdx, startIdx + chunkLong)
         : undefined;
       const avoidLongPrompts = collectedLong
-        .slice(-30)
-        .flatMap((q) => [q.prompt.slice(0, 100), ...(q.orPrompt ? [q.orPrompt.slice(0, 100)] : [])]);
+        .slice(-25)
+        .flatMap((q) => [q.prompt.slice(0, 75), ...(q.orPrompt ? [q.orPrompt.slice(0, 75)] : [])]);
 
       let longRes: GenerateMCQResponse;
       try {
@@ -426,15 +473,16 @@ export async function generateMCQsFromServer(
         sameSizeRetries = 0;
         rateLimitRetries = 0;
       } catch (err) {
-        if (isRetryableRateLimitError(err) && rateLimitRetries < 2) {
+        if (isRetryableRateLimitError(err) && rateLimitRetries < 4) {
+          const waitMs = computeRateLimitWaitMs(err, rateLimitRetries);
           rateLimitRetries += 1;
           longBatchIdx += 1;
           onProgress?.(
             Math.min(collectedLong.length, totalRequestedLong),
             totalRequestedLong,
-            'AI rate-limit pause — resuming Long Qs in 5s...',
+            `Rate-limit cooldown (${Math.round(waitMs / 1000)}s) — Long Qs ${collectedLong.length}/${totalRequestedLong}...`,
           );
-          await new Promise((r) => setTimeout(r, 5000));
+          await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
         if (isRetryableTimeoutError(err)) {
@@ -444,10 +492,10 @@ export async function generateMCQsFromServer(
             longBatchIdx += 1;
             continue;
           }
-          if (sameSizeRetries < 2) {
+          if (sameSizeRetries < 3) {
             sameSizeRetries += 1;
             longBatchIdx += 1;
-            await new Promise((r) => setTimeout(r, 700));
+            await new Promise((r) => setTimeout(r, 800));
             continue;
           }
         }
@@ -479,25 +527,25 @@ export async function generateMCQsFromServer(
     }
   }
 
-  // 3. Generate General MCQs in Netlify-safe fast batches (6 per call, auto-shrink down to 1 on slow responses)
+  // 3. Generate General MCQs in Netlify-safe fast batches (8 per call, auto-shrink down to 1 on slow responses)
   let remainingGeneral = requestedGeneralMcqs - collectedQuestions.length;
   let batchIndex = 0;
-  let activeBatchSize = 6;
+  let activeBatchSize = initialMcqBatch;
   let sameSizeRetries = 0;
   let rateLimitRetries = 0;
 
-  while (remainingGeneral > 0 && batchIndex < 80) {
+  while (remainingGeneral > 0 && batchIndex < 120) {
     if (
       (batchIndex > 0 || collectedShort.length > 0 || collectedLong.length > 0) &&
       sameSizeRetries === 0 &&
       rateLimitRetries === 0
     ) {
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, interBatchDelayMs));
     }
     const chunkCount = Math.min(remainingGeneral, activeBatchSize);
     const avoidPrompts = collectedQuestions
-      .slice(-50)
-      .map((q) => q.prompt.slice(0, 110));
+      .slice(-35)
+      .map((q) => q.prompt.slice(0, 75));
 
     let chunkRes: GenerateMCQResponse;
     try {
@@ -512,15 +560,16 @@ export async function generateMCQsFromServer(
       sameSizeRetries = 0;
       rateLimitRetries = 0;
     } catch (err) {
-      if (isRetryableRateLimitError(err) && rateLimitRetries < 2) {
+      if (isRetryableRateLimitError(err) && rateLimitRetries < 4) {
+        const waitMs = computeRateLimitWaitMs(err, rateLimitRetries);
         rateLimitRetries += 1;
         batchIndex += 1;
         onProgress?.(
           Math.min(collectedQuestions.length, totalRequestedMcqs),
           totalRequestedMcqs,
-          'AI rate-limit pause — resuming General MCQs in 5s...',
+          `Rate-limit cooldown (${Math.round(waitMs / 1000)}s) — ${collectedQuestions.length}/${totalRequestedMcqs} MCQs ready...`,
         );
-        await new Promise((r) => setTimeout(r, 5000));
+        await new Promise((r) => setTimeout(r, waitMs));
         continue;
       }
       if (isRetryableTimeoutError(err)) {
@@ -530,10 +579,10 @@ export async function generateMCQsFromServer(
           batchIndex += 1;
           continue;
         }
-        if (sameSizeRetries < 2) {
+        if (sameSizeRetries < 3) {
           sameSizeRetries += 1;
           batchIndex += 1;
-          await new Promise((r) => setTimeout(r, 700));
+          await new Promise((r) => setTimeout(r, 800));
           continue;
         }
       }
@@ -567,29 +616,30 @@ export async function generateMCQsFromServer(
     }
   }
 
-  // 4. Generate Scenario-Based Sets (1 Scenario + 4 linked MCQs per call)
+  // 4. Generate Scenario-Based Sets (1 Scenario + 4 linked MCQs per call, with 2+2 split fallback on timeout)
   if (scenarioSetsCount > 0) {
     const usedScenarioSummaries: string[] = [];
 
     for (let scenIdx = 1; scenIdx <= scenarioSetsCount; scenIdx += 1) {
       if (collectedQuestions.length > 0 || collectedShort.length > 0 || collectedLong.length > 0 || scenIdx > 1) {
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, interBatchDelayMs));
       }
 
       const scenAvoid = [
-        ...usedScenarioSummaries.slice(-20),
-        ...collectedQuestions.slice(-25).map((q) => q.prompt.slice(0, 90)),
+        ...usedScenarioSummaries.slice(-15),
+        ...collectedQuestions.slice(-20).map((q) => q.prompt.slice(0, 70)),
       ];
 
       let scenRes: GenerateMCQResponse | null = null;
       let timeoutRetries = 0;
       let rlRetries = 0;
+      let scenTargetCount = mcqsPerScenario;
 
       while (!scenRes) {
         try {
           scenRes = await executeSingleGenerateCall({
             ...req,
-            questionCount: mcqsPerScenario,
+            questionCount: scenTargetCount,
             shortQuestionCount: 0,
             longQuestionCount: 0,
             mcqGenerationMode: 'scenario_set',
@@ -597,19 +647,24 @@ export async function generateMCQsFromServer(
             ...(scenAvoid.length > 0 ? { avoidPrompts: scenAvoid } : {}),
           });
         } catch (err) {
-          if (isRetryableRateLimitError(err) && rlRetries < 2) {
+          if (isRetryableRateLimitError(err) && rlRetries < 4) {
+            const waitMs = computeRateLimitWaitMs(err, rlRetries);
             rlRetries += 1;
             onProgress?.(
               Math.min(collectedQuestions.length, totalRequestedMcqs),
               totalRequestedMcqs,
-              `AI rate-limit pause — resuming Scenario ${scenIdx}/${scenarioSetsCount} in 5s...`,
+              `Rate-limit cooldown (${Math.round(waitMs / 1000)}s) — Scenario ${scenIdx}/${scenarioSetsCount}...`,
             );
-            await new Promise((r) => setTimeout(r, 5000));
+            await new Promise((r) => setTimeout(r, waitMs));
             continue;
           }
-          if (isRetryableTimeoutError(err) && timeoutRetries < 2) {
+          if (isRetryableTimeoutError(err) && timeoutRetries < 3) {
             timeoutRetries += 1;
-            await new Promise((r) => setTimeout(r, 700));
+            // After a 4-question scenario timeout, fall back to 2 initial MCQs + 2 top-up MCQs
+            if (scenTargetCount > 2) {
+              scenTargetCount = 2;
+            }
+            await new Promise((r) => setTimeout(r, 800));
             continue;
           }
           throw err;
@@ -632,41 +687,58 @@ export async function generateMCQsFromServer(
         scenarioText: q.scenarioText || firstScenText,
       }));
 
-      // Top up to 4 questions if a scenario returned fewer than 4
+      // Top up to 4 questions if a scenario returned fewer than 4 or split due to timeout
       if (blockQuestions.length > 0 && blockQuestions.length < mcqsPerScenario && firstScenText) {
-        try {
-          const needed = mcqsPerScenario - blockQuestions.length;
-          const topUpRes = await executeSingleGenerateCall({
-            ...req,
-            questionCount: needed,
-            shortQuestionCount: 0,
-            longQuestionCount: 0,
-            mcqGenerationMode: 'scenario_set',
-            scenarioIndex: scenIdx,
-            scenarioTitle: firstScenTitle,
-            scenarioPassage: firstScenText,
-            avoidPrompts: blockQuestions.map((q) => q.prompt.slice(0, 110)),
-          });
-          const existingBlockPrompts = new Set(
-            blockQuestions.map((q) => q.prompt.trim().toLowerCase()),
-          );
-          const extra = topUpRes.questions
-            .filter((q) => !existingBlockPrompts.has(q.prompt.trim().toLowerCase()))
-            .slice(0, needed)
-            .map((q) => ({
-              ...q,
-              scenarioId: scenId,
+        let topUpRlRetries = 0;
+        let topUpTimeoutRetries = 0;
+        while (blockQuestions.length < mcqsPerScenario && topUpTimeoutRetries < 2) {
+          try {
+            await new Promise((r) => setTimeout(r, Math.max(400, Math.round(interBatchDelayMs / 2))));
+            const needed = mcqsPerScenario - blockQuestions.length;
+            const topUpRes = await executeSingleGenerateCall({
+              ...req,
+              questionCount: needed,
+              shortQuestionCount: 0,
+              longQuestionCount: 0,
+              mcqGenerationMode: 'scenario_set',
+              scenarioIndex: scenIdx,
               scenarioTitle: firstScenTitle,
-              scenarioText: firstScenText,
-            }));
-          blockQuestions = [...blockQuestions, ...extra];
-        } catch {
-          // Keep the partial scenario set cleanly if top-up fails
+              scenarioPassage: firstScenText,
+              avoidPrompts: blockQuestions.map((q) => q.prompt.slice(0, 75)),
+            });
+            const existingBlockPrompts = new Set(
+              blockQuestions.map((q) => q.prompt.trim().toLowerCase()),
+            );
+            const extra = topUpRes.questions
+              .filter((q) => !existingBlockPrompts.has(q.prompt.trim().toLowerCase()))
+              .slice(0, needed)
+              .map((q) => ({
+                ...q,
+                scenarioId: scenId,
+                scenarioTitle: firstScenTitle,
+                scenarioText: firstScenText,
+              }));
+            if (extra.length === 0) break;
+            blockQuestions = [...blockQuestions, ...extra];
+          } catch (topUpErr) {
+            if (isRetryableRateLimitError(topUpErr) && topUpRlRetries < 3) {
+              const waitMs = computeRateLimitWaitMs(topUpErr, topUpRlRetries);
+              topUpRlRetries += 1;
+              await new Promise((r) => setTimeout(r, waitMs));
+              continue;
+            }
+            if (isRetryableTimeoutError(topUpErr) && topUpTimeoutRetries < 2) {
+              topUpTimeoutRetries += 1;
+              await new Promise((r) => setTimeout(r, 700));
+              continue;
+            }
+            break;
+          }
         }
       }
 
       if (firstScenTitle || firstScenText) {
-        usedScenarioSummaries.push(`${firstScenTitle}: ${firstScenText.slice(0, 90)}`);
+        usedScenarioSummaries.push(`${firstScenTitle}: ${firstScenText.slice(0, 75)}`);
       }
       collectedQuestions.push(...blockQuestions);
       onProgress?.(

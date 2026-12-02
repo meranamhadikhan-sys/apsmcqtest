@@ -344,11 +344,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       ...(fbiseMcqCognitiveRule ? [`7. ${fbiseMcqCognitiveRule}`] : []),
       ...(Array.isArray(body.avoidPrompts) && body.avoidPrompts.length > 0
         ? [
-            `8. Do NOT repeat or paraphrase any of these already-generated questions: ${body.avoidPrompts
+            `8. Do NOT repeat or paraphrase any of these already-generated stems: ${body.avoidPrompts
               .filter((item: unknown): item is string => typeof item === 'string')
-              .map((item: string) => item.trim().slice(0, 120))
+              .map((item: string) => item.trim().slice(0, 75))
               .filter(Boolean)
-              .slice(0, 60)
+              .slice(0, 35)
               .join(' | ')}`,
           ]
         : []),
@@ -361,6 +361,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
     let response;
     let lastApiErr: unknown = null;
+    let anyMinuteQuotaHit = false;
+    let anyDailyQuotaHit = false;
+    let bestRetryAfterSeconds: number | null = null;
     for (const modelName of modelsToTry) {
       let succeeded = false;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -510,6 +513,20 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           const isTransient =
             msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand');
           if (isQuotaOrRate) {
+            const mRetry = msg.match(/retry in\s*([\d.]+)\s*s/i) || msg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+            if (mRetry?.[1]) {
+              const sec = Math.ceil(Number(mRetry[1]));
+              if (Number.isFinite(sec) && sec > 0) {
+                bestRetryAfterSeconds = bestRetryAfterSeconds === null ? sec : Math.min(bestRetryAfterSeconds, sec);
+              }
+            }
+            const isZero = /limit\s*[:=]\s*['"]?0\b|"quotaValue"\s*:\s*"0"/i.test(msg);
+            const isDaily = /perday|per_day|requests_per_day|\brpd\b/i.test(msg);
+            if (isZero || isDaily) {
+              anyDailyQuotaHit = true;
+            } else {
+              anyMinuteQuotaHit = true;
+            }
             break;
           }
           if (isTransient) {
@@ -526,10 +543,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     }
     if (!response) {
       const lastMsg = lastApiErr instanceof Error ? lastApiErr.message : String(lastApiErr ?? '');
-      if (lastMsg.includes('429') || lastMsg.includes('RESOURCE_EXHAUSTED') || lastMsg.includes('quota')) {
+      if (anyMinuteQuotaHit || anyDailyQuotaHit || lastMsg.includes('429') || lastMsg.includes('RESOURCE_EXHAUSTED') || lastMsg.includes('quota')) {
+        const isEffectiveDaily = !anyMinuteQuotaHit && anyDailyQuotaHit;
         res.status(429).json({
-          error:
-            'Daily AI free-tier request limit reached temporarily. Please wait a little while and try again, or add questions manually below.',
+          quotaScope: isEffectiveDaily ? 'daily' : 'minute',
+          ...(bestRetryAfterSeconds !== null ? { retryAfterSeconds: bestRetryAfterSeconds } : {}),
+          error: isEffectiveDaily
+            ? 'Daily AI free-tier request limit reached for today on this Google project. Create a key in a NEW project at aistudio.google.com/apikey or wait for daily reset.'
+            : 'AI per-minute rate limit reached temporarily. Waiting automatically before resuming...',
         });
         return;
       }

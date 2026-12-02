@@ -151,6 +151,13 @@ export function TestGeneratorPanel({
     type: 'mcq' | 'short' | 'long';
     index: number;
   } | null>(null);
+  const [addingTarget, setAddingTarget] = useState<string | null>(null);
+  const [lastRemovedItem, setLastRemovedItem] = useState<{
+    kind: 'mcq' | 'short' | 'long';
+    index: number;
+    label: string;
+    item: MCQQuestion | SubjectiveQuestion;
+  } | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [showPrintModal, setShowPrintModal] = useState(false);
   const [showFourSetsModal, setShowFourSetsModal] = useState(false);
@@ -504,38 +511,72 @@ export function TestGeneratorPanel({
     );
   }
 
-  function handleAddManualQuestion() {
+  function handleAddManualQuestion(
+    insertAfterIdx?: number,
+    scenarioMeta?: { scenarioId?: string; scenarioTitle?: string; scenarioText?: string },
+  ) {
     if (questions.length >= 200) return;
-    setQuestions((prev) => [
-      ...prev,
-      {
+    setQuestions((prev) => {
+      const refMcq =
+        typeof insertAfterIdx === 'number' && insertAfterIdx >= 0 && insertAfterIdx < prev.length
+          ? prev[insertAfterIdx]
+          : undefined;
+      const effectiveScenarioText = (scenarioMeta?.scenarioText ?? refMcq?.scenarioText ?? '').trim();
+      const effectiveScenarioTitle = (scenarioMeta?.scenarioTitle ?? refMcq?.scenarioTitle ?? '').trim();
+      const effectiveScenarioId = (scenarioMeta?.scenarioId ?? refMcq?.scenarioId ?? '').trim();
+      const newMcq: MCQQuestion = {
         prompt: '',
         options: ['', '', '', ''],
         correctIndex: 0,
         explanation: '',
-        topicTag: topic.trim() || subject,
-      },
-    ]);
+        topicTag: refMcq?.topicTag || topic.trim() || subject,
+        ...(effectiveScenarioText
+          ? {
+              scenarioId: effectiveScenarioId || 'scen-1',
+              ...(effectiveScenarioTitle ? { scenarioTitle: effectiveScenarioTitle } : {}),
+              scenarioText: effectiveScenarioText,
+            }
+          : {}),
+      };
+      if (typeof insertAfterIdx === 'number' && insertAfterIdx >= 0 && insertAfterIdx < prev.length) {
+        return [...prev.slice(0, insertAfterIdx + 1), newMcq, ...prev.slice(insertAfterIdx + 1)];
+      }
+      return [...prev, newMcq];
+    });
     if (!title.trim()) {
       setTitle(`${grade} ${subject} Paper`);
     }
   }
 
   function handleRemoveQuestion(idx: number) {
-    setQuestions((prev) => prev.filter((_, i) => i !== idx));
+    setQuestions((prev) => {
+      const target = prev[idx];
+      if (target) {
+        setLastRemovedItem({
+          kind: 'mcq',
+          index: idx,
+          label: `MCQ ${idx + 1}`,
+          item: target,
+        });
+      }
+      return prev.filter((_, i) => i !== idx);
+    });
   }
 
-  function handleAddManualShortQuestion() {
+  function handleAddManualShortQuestion(insertAfterIdx?: number) {
     if (shortQuestions.length >= 50) return;
-    setShortQuestions((prev) => [
-      ...prev,
-      {
-        prompt: '',
-        suggestedAnswer: '',
-        marks: marksPerShort,
-        topicTag: topic.trim() || subject,
-      },
-    ]);
+    const newShort: SubjectiveQuestion = {
+      prompt: '',
+      suggestedAnswer: '',
+      marks: marksPerShort,
+      topicTag: topic.trim() || subject,
+    };
+    setShortQuestions((prev) => {
+      if (typeof insertAfterIdx === 'number' && insertAfterIdx >= 0 && insertAfterIdx < prev.length) {
+        return [...prev.slice(0, insertAfterIdx + 1), newShort, ...prev.slice(insertAfterIdx + 1)];
+      }
+      return [...prev, newShort];
+    });
     if (!title.trim()) {
       setTitle(`${grade} ${subject} Paper`);
     }
@@ -548,20 +589,34 @@ export function TestGeneratorPanel({
   }
 
   function handleRemoveShortQuestion(idx: number) {
-    setShortQuestions((prev) => prev.filter((_, i) => i !== idx));
+    setShortQuestions((prev) => {
+      const target = prev[idx];
+      if (target) {
+        setLastRemovedItem({
+          kind: 'short',
+          index: idx,
+          label: `Short Part ${idx + 1}`,
+          item: target,
+        });
+      }
+      return prev.filter((_, i) => i !== idx);
+    });
   }
 
-  function handleAddManualLongQuestion() {
+  function handleAddManualLongQuestion(insertAfterIdx?: number) {
     if (longQuestions.length >= 25) return;
-    setLongQuestions((prev) => [
-      ...prev,
-      {
-        prompt: '',
-        suggestedAnswer: '',
-        marks: marksPerLong,
-        topicTag: topic.trim() || subject,
-      },
-    ]);
+    const newLong: SubjectiveQuestion = {
+      prompt: '',
+      suggestedAnswer: '',
+      marks: marksPerLong,
+      topicTag: topic.trim() || subject,
+    };
+    setLongQuestions((prev) => {
+      if (typeof insertAfterIdx === 'number' && insertAfterIdx >= 0 && insertAfterIdx < prev.length) {
+        return [...prev.slice(0, insertAfterIdx + 1), newLong, ...prev.slice(insertAfterIdx + 1)];
+      }
+      return [...prev, newLong];
+    });
     if (!title.trim()) {
       setTitle(`${grade} ${subject} Paper`);
     }
@@ -574,7 +629,144 @@ export function TestGeneratorPanel({
   }
 
   function handleRemoveLongQuestion(idx: number) {
-    setLongQuestions((prev) => prev.filter((_, i) => i !== idx));
+    setLongQuestions((prev) => {
+      const target = prev[idx];
+      if (target) {
+        setLastRemovedItem({
+          kind: 'long',
+          index: idx,
+          label: `Long Part ${idx + 1}`,
+          item: target,
+        });
+      }
+      return prev.filter((_, i) => i !== idx);
+    });
+  }
+
+  function handleUndoRemove() {
+    if (!lastRemovedItem) return;
+    const { kind, index, item } = lastRemovedItem;
+    if (kind === 'mcq') {
+      setQuestions((prev) => {
+        const pos = Math.min(Math.max(index, 0), prev.length);
+        return [...prev.slice(0, pos), item as MCQQuestion, ...prev.slice(pos)];
+      });
+    } else if (kind === 'short') {
+      setShortQuestions((prev) => {
+        const pos = Math.min(Math.max(index, 0), prev.length);
+        return [...prev.slice(0, pos), item as SubjectiveQuestion, ...prev.slice(pos)];
+      });
+    } else {
+      setLongQuestions((prev) => {
+        const pos = Math.min(Math.max(index, 0), prev.length);
+        return [...prev.slice(0, pos), item as SubjectiveQuestion, ...prev.slice(pos)];
+      });
+    }
+    setLastRemovedItem(null);
+  }
+
+  async function handleAddAiQuestion(
+    mode: 'general_mcq' | 'scenario_mcq' | 'short' | 'long',
+    options?: {
+      insertAfterIdx?: number;
+      targetKey?: string;
+      scenarioId?: string;
+      scenarioTitle?: string;
+      scenarioText?: string;
+    },
+  ) {
+    if (addingTarget || replacingTarget || generating) return;
+    const spinnerKey = options?.targetKey || mode;
+    setErrorMsg(null);
+    setAddingTarget(spinnerKey);
+
+    const fbiseExclusionClause =
+      board === 'fbise_nbf'
+        ? buildFbiseExclusionPromptBlock(board, grade, subject, selectedChapters)
+        : undefined;
+
+    const avoidPrompts =
+      mode === 'general_mcq' || mode === 'scenario_mcq'
+        ? questions.slice(-35).map((q) => q.prompt.slice(0, 80)).filter(Boolean)
+        : mode === 'short'
+          ? shortQuestions
+              .slice(-25)
+              .flatMap((q) => [q.prompt.slice(0, 80), ...(q.orPrompt ? [q.orPrompt.slice(0, 80)] : [])])
+              .filter(Boolean)
+          : longQuestions
+              .slice(-20)
+              .flatMap((q) => [q.prompt.slice(0, 80), ...(q.orPrompt ? [q.orPrompt.slice(0, 80)] : [])])
+              .filter(Boolean);
+
+    try {
+      const scenText = (options?.scenarioText ?? '').trim();
+      const scenTitle = (options?.scenarioTitle ?? '').trim();
+      const res = await generateMCQsFromServer({
+        board,
+        grade,
+        subject,
+        topic: topic.trim(),
+        selectedChapters: selectedChapters.length > 0 ? selectedChapters : undefined,
+        syllabusChapters: visibleChapters,
+        difficulty,
+        questionCount: mode === 'general_mcq' || mode === 'scenario_mcq' ? 1 : 0,
+        shortQuestionCount: mode === 'short' ? 1 : 0,
+        longQuestionCount: mode === 'long' ? 1 : 0,
+        ...(mode === 'scenario_mcq' && scenText
+          ? {
+              mcqGenerationMode: 'scenario_set' as const,
+              scenarioPassage: scenText,
+              ...(scenTitle ? { scenarioTitle: scenTitle } : {}),
+            }
+          : mode === 'general_mcq'
+            ? { mcqGenerationMode: 'general_only' as const }
+            : {}),
+        includeShortOr: mode === 'short' ? includeShortOr : false,
+        includeLongOr: mode === 'long' ? includeLongOr : false,
+        shortMarks: marksPerShort,
+        longMarks: marksPerLong,
+        ...(fbiseExclusionClause ? { fbiseExclusionClause } : {}),
+        ...(avoidPrompts.length > 0 ? { avoidPrompts } : {}),
+      });
+
+      if (mode === 'general_mcq' || mode === 'scenario_mcq') {
+        const added = res.questions[0];
+        if (!added) throw new Error('Could not generate a new MCQ. Please try again.');
+        const mergedAdded: MCQQuestion =
+          mode === 'scenario_mcq' && scenText
+            ? {
+                ...added,
+                scenarioId: options?.scenarioId || 'scen-1',
+                ...(scenTitle ? { scenarioTitle: scenTitle } : {}),
+                scenarioText: scenText,
+              }
+            : added;
+        setQuestions((prev) => {
+          const idx = options?.insertAfterIdx;
+          if (typeof idx === 'number' && idx >= 0 && idx < prev.length) {
+            return [...prev.slice(0, idx + 1), mergedAdded, ...prev.slice(idx + 1)];
+          }
+          return [...prev, mergedAdded];
+        });
+      } else if (mode === 'short') {
+        const added = res.shortQuestions[0];
+        if (!added) throw new Error('Could not generate a new Short Question. Please try again.');
+        setShortQuestions((prev) => [...prev, { ...added, marks: added.marks || marksPerShort }]);
+      } else {
+        const added = res.longQuestions[0];
+        if (!added) throw new Error('Could not generate a new Long Question. Please try again.');
+        setLongQuestions((prev) => [...prev, { ...added, marks: added.marks || marksPerLong }]);
+      }
+      if (!title.trim() && res.title) {
+        setTitle(res.title);
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Failed to generate a new question. Please try again.',
+      );
+    } finally {
+      setAddingTarget(null);
+    }
   }
 
   async function handlePublish(e: React.FormEvent) {
@@ -1891,7 +2083,7 @@ export function TestGeneratorPanel({
 
           <button
             type="button"
-            onClick={handleAddManualQuestion}
+            onClick={() => handleAddManualQuestion()}
             className="px-4 py-2.5 text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -1900,7 +2092,7 @@ export function TestGeneratorPanel({
 
           <button
             type="button"
-            onClick={handleAddManualShortQuestion}
+            onClick={() => handleAddManualShortQuestion()}
             className="px-4 py-2.5 text-sm font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -1909,7 +2101,7 @@ export function TestGeneratorPanel({
 
           <button
             type="button"
-            onClick={handleAddManualLongQuestion}
+            onClick={() => handleAddManualLongQuestion()}
             className="px-4 py-2.5 text-sm font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -1923,9 +2115,34 @@ export function TestGeneratorPanel({
         <form onSubmit={handlePublish} className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
           <div className="px-3.5 py-2.5 rounded-lg bg-blue-50/70 border border-blue-200 text-xs text-blue-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <span>
-              <strong>Review &amp; Edit Before Saving:</strong> Click inside any question, option, correct answer radio button, or marks box to change it directly — or press <strong>Replace with AI</strong> on any single question to swap only that question.
+              <strong>Review &amp; Edit Before Saving:</strong> Edit any question directly, click <strong>Replace with AI</strong> to swap it, click <strong>+ Add</strong> to insert a new question right below, or click <strong>Remove</strong>.
             </span>
           </div>
+
+          {lastRemovedItem && (
+            <div className="px-3.5 py-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong>{lastRemovedItem.label} removed.</strong> You can restore it or click <strong>+ Add</strong> inside any section to add a new question.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleUndoRemove}
+                  className="px-2.5 py-1 font-semibold bg-white border border-amber-400 text-amber-900 hover:bg-amber-100 rounded cursor-pointer"
+                >
+                  Undo Remove
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLastRemovedItem(null)}
+                  className="text-amber-700 hover:text-amber-950 p-1 cursor-pointer"
+                  aria-label="Dismiss notice"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-4 border-b border-slate-200">
             <div className="flex-1">
@@ -2079,21 +2296,30 @@ export function TestGeneratorPanel({
                         : '';
                     const isScenarioStart = Boolean(scenText) && (qIdx === 0 || scenKey !== prevScenKey);
 
+                    const nextQ = qIdx + 1 < questions.length ? questions[qIdx + 1] : undefined;
+                    const nextScenKey = nextQ
+                      ? (nextQ.scenarioId ?? '').trim() || (nextQ.scenarioText ?? '').trim()
+                      : '';
+                    const isScenarioEnd = Boolean(scenText) && scenKey !== nextScenKey;
+
                     let scenarioEndIdx = qIdx;
                     let currentScenarioNum = 0;
                     if (isScenarioStart) {
                       scenarioCounter += 1;
                       currentScenarioNum = scenarioCounter;
                       while (scenarioEndIdx + 1 < questions.length) {
-                        const nextQ = questions[scenarioEndIdx + 1];
-                        const nextKey = (nextQ?.scenarioId ?? '').trim() || (nextQ?.scenarioText ?? '').trim();
-                        if (nextKey === scenKey) {
+                        const candidateQ = questions[scenarioEndIdx + 1];
+                        const candidateKey =
+                          (candidateQ?.scenarioId ?? '').trim() || (candidateQ?.scenarioText ?? '').trim();
+                        if (candidateKey === scenKey) {
                           scenarioEndIdx += 1;
                         } else {
                           break;
                         }
                       }
                     }
+
+                    const scenarioAddKey = `scen:${scenKey || qIdx}`;
 
                     return (
                       <React.Fragment key={qIdx}>
@@ -2132,7 +2358,7 @@ export function TestGeneratorPanel({
                               : 'bg-slate-50 border-slate-200'
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="flex items-center gap-2 text-xs text-slate-600 tabular-nums">
                               <span className="font-semibold text-slate-900">MCQ {qIdx + 1}</span>
                               <span aria-hidden="true">·</span>
@@ -2143,10 +2369,10 @@ export function TestGeneratorPanel({
                                 </span>
                               )}
                             </div>
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          disabled={replacingTarget !== null || generating}
+                          disabled={replacingTarget !== null || addingTarget !== null || generating}
                           onClick={() => void handleRegenerateSingleItem('mcq', qIdx)}
                           className="text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-50 px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
                         >
@@ -2160,6 +2386,15 @@ export function TestGeneratorPanel({
                           {replacingTarget?.type === 'mcq' && replacingTarget.index === qIdx
                             ? 'Replacing...'
                             : 'Replace with AI'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAddManualQuestion(qIdx)}
+                          title="Insert a new MCQ directly below"
+                          className="text-xs font-semibold text-emerald-700 bg-white border border-emerald-200 hover:bg-emerald-50 px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Add
                         </button>
                         <button
                           type="button"
@@ -2226,9 +2461,82 @@ export function TestGeneratorPanel({
                       className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 text-slate-700"
                     />
                   </div>
+                        {isScenarioEnd && (
+                          <div className="flex flex-wrap items-center justify-end gap-2 px-3 py-2 bg-indigo-50/50 border border-dashed border-indigo-300 rounded-lg">
+                            <span className="text-xs text-indigo-900 font-medium mr-auto">
+                              Need another MCQ in Scenario {scenarioCounter}?
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleAddManualQuestion(qIdx, {
+                                  scenarioId: q.scenarioId || scenKey,
+                                  scenarioTitle: q.scenarioTitle,
+                                  scenarioText: q.scenarioText,
+                                })
+                              }
+                              className="text-xs font-semibold text-indigo-900 bg-white border border-indigo-300 hover:bg-indigo-100 px-3 py-1.5 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              Add Blank to Scenario {scenarioCounter}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={addingTarget !== null || replacingTarget !== null || generating}
+                              onClick={() =>
+                                void handleAddAiQuestion('scenario_mcq', {
+                                  insertAfterIdx: qIdx,
+                                  targetKey: scenarioAddKey,
+                                  scenarioId: q.scenarioId || scenKey,
+                                  scenarioTitle: q.scenarioTitle,
+                                  scenarioText: q.scenarioText,
+                                })
+                              }
+                              className="text-xs font-semibold text-white bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 px-3 py-1.5 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              {addingTarget === scenarioAddKey ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5" />
+                              )}
+                              {addingTarget === scenarioAddKey
+                                ? 'Generating...'
+                                : `AI Add 1 to Scenario ${scenarioCounter}`}
+                            </button>
+                          </div>
+                        )}
                       </React.Fragment>
                     );
                   })}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                  <span className="text-xs text-slate-500">
+                    Section A total: <strong className="text-slate-800">{questions.length} MCQs</strong>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleAddManualQuestion()}
+                      className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Blank MCQ
+                    </button>
+                    <button
+                      type="button"
+                      disabled={addingTarget !== null || replacingTarget !== null || generating}
+                      onClick={() => void handleAddAiQuestion('general_mcq')}
+                      className="text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {addingTarget === 'general_mcq' ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="w-3.5 h-3.5" />
+                      )}
+                      {addingTarget === 'general_mcq' ? 'Generating MCQ...' : 'AI Add 1 MCQ'}
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -2264,7 +2572,7 @@ export function TestGeneratorPanel({
                           <span aria-hidden="true">·</span>
                           <span>{sq.topicTag || subject}</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
                           <button
                             type="button"
                             onClick={() =>
@@ -2299,7 +2607,7 @@ export function TestGeneratorPanel({
                           </label>
                           <button
                             type="button"
-                            disabled={replacingTarget !== null || generating}
+                            disabled={replacingTarget !== null || addingTarget !== null || generating}
                             onClick={() => void handleRegenerateSingleItem('short', idx)}
                             className="text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-50 px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
                           >
@@ -2313,6 +2621,15 @@ export function TestGeneratorPanel({
                             {replacingTarget?.type === 'short' && replacingTarget.index === idx
                               ? 'Replacing...'
                               : 'Replace with AI'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAddManualShortQuestion(idx)}
+                            title="Insert a new Short Question directly below"
+                            className="text-xs font-semibold text-emerald-700 bg-white border border-emerald-200 hover:bg-emerald-50 px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Add
                           </button>
                           <button
                             type="button"
@@ -2371,6 +2688,34 @@ export function TestGeneratorPanel({
                   );
                 })}
               </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-teal-200/70">
+                <span className="text-xs text-slate-500">
+                  Short section total: <strong className="text-teal-900">{shortQuestions.length} parts</strong>
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleAddManualShortQuestion()}
+                    className="text-xs font-semibold text-teal-900 bg-teal-50 border border-teal-300 hover:bg-teal-100 px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Blank Short Q
+                  </button>
+                  <button
+                    type="button"
+                    disabled={addingTarget !== null || replacingTarget !== null || generating}
+                    onClick={() => void handleAddAiQuestion('short')}
+                    className="text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {addingTarget === 'short' ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
+                    {addingTarget === 'short' ? 'Generating Short Q...' : 'AI Add 1 Short Q'}
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -2404,7 +2749,7 @@ export function TestGeneratorPanel({
                           <span aria-hidden="true">·</span>
                           <span>{lq.topicTag || subject}</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
                           <button
                             type="button"
                             onClick={() =>
@@ -2439,7 +2784,7 @@ export function TestGeneratorPanel({
                           </label>
                           <button
                             type="button"
-                            disabled={replacingTarget !== null || generating}
+                            disabled={replacingTarget !== null || addingTarget !== null || generating}
                             onClick={() => void handleRegenerateSingleItem('long', idx)}
                             className="text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-50 px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
                           >
@@ -2453,6 +2798,15 @@ export function TestGeneratorPanel({
                             {replacingTarget?.type === 'long' && replacingTarget.index === idx
                               ? 'Replacing...'
                               : 'Replace with AI'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAddManualLongQuestion(idx)}
+                            title="Insert a new Long Question directly below"
+                            className="text-xs font-semibold text-emerald-700 bg-white border border-emerald-200 hover:bg-emerald-50 px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Add
                           </button>
                           <button
                             type="button"
@@ -2510,6 +2864,34 @@ export function TestGeneratorPanel({
                     </div>
                   );
                 })}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-indigo-200/70">
+                <span className="text-xs text-slate-500">
+                  Long section total: <strong className="text-indigo-900">{longQuestions.length} parts</strong>
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleAddManualLongQuestion()}
+                    className="text-xs font-semibold text-indigo-900 bg-indigo-50 border border-indigo-300 hover:bg-indigo-100 px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Blank Long Q
+                  </button>
+                  <button
+                    type="button"
+                    disabled={addingTarget !== null || replacingTarget !== null || generating}
+                    onClick={() => void handleAddAiQuestion('long')}
+                    className="text-xs font-semibold text-white bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {addingTarget === 'long' ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
+                    {addingTarget === 'long' ? 'Generating Long Q...' : 'AI Add 1 Long Q'}
+                  </button>
+                </div>
               </div>
             </div>
           )}

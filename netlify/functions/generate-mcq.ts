@@ -288,11 +288,17 @@ export default async function handler(req: Request): Promise<Response> {
       sectionRequirements.push('- "questions": Return an empty array [].');
     }
 
+    if (questionCount + shortQuestionCount + longQuestionCount > 0) {
+      sectionRequirements.push(
+        'SPEED & CONCISENESS RULE: Keep explanations crisp (1 sentence, <= 18 words), short answers concise (2-4 lines, <= 50 words), and long answers focused marking-scheme key points (<= 90 words) so JSON stays clean and fast.',
+      );
+    }
+
     if (shortQuestionCount > 0) {
       sectionRequirements.push(
         includeShortOr
-          ? `- "shortQuestions": Generate exactly ${shortQuestionCount} ${boardShortName} Short Answer Questions (${shortMarks} marks each, concise 3–5 line textbook answer expected). For EVERY short question, provide BOTH a primary "prompt" (with "suggestedAnswer") AND a distinct alternative "orPrompt" (with "orSuggestedAnswer") from the syllabus so students get an "OR" (ya yeh / ya woh) choice on each question, plus "topicTag".`
-          : `- "shortQuestions": Generate exactly ${shortQuestionCount} ${boardShortName} Short Answer Questions (${shortMarks} marks each, concise 3–5 line textbook answer expected), with a clear "prompt", concise marking-scheme "suggestedAnswer", and "topicTag".`,
+          ? `- "shortQuestions": Generate exactly ${shortQuestionCount} ${boardShortName} Short Answer Questions (${shortMarks} marks each, concise 2–4 line textbook answer). For EVERY short question, provide BOTH primary "prompt" ("suggestedAnswer") AND distinct alternative "orPrompt" ("orSuggestedAnswer") for an "OR" choice, plus "topicTag".`
+          : `- "shortQuestions": Generate exactly ${shortQuestionCount} ${boardShortName} Short Answer Questions (${shortMarks} marks each, concise 2–4 line textbook answer), with "prompt", concise marking-scheme "suggestedAnswer", and "topicTag".`,
       );
     } else {
       sectionRequirements.push('- "shortQuestions": Return an empty array [].');
@@ -339,11 +345,11 @@ export default async function handler(req: Request): Promise<Response> {
       ...(fbiseMcqCognitiveRule ? [`7. ${fbiseMcqCognitiveRule}`] : []),
       ...(Array.isArray(body.avoidPrompts) && body.avoidPrompts.length > 0
         ? [
-            `8. Do NOT repeat or paraphrase any of these already-generated questions: ${body.avoidPrompts
+            `8. Do NOT repeat or paraphrase any of these already-generated stems: ${body.avoidPrompts
               .filter((item: unknown): item is string => typeof item === 'string')
-              .map((item: string) => item.trim().slice(0, 120))
+              .map((item: string) => item.trim().slice(0, 75))
               .filter(Boolean)
-              .slice(0, 60)
+              .slice(0, 35)
               .join(' | ')}`,
           ]
         : []),
@@ -358,6 +364,9 @@ export default async function handler(req: Request): Promise<Response> {
     let lastApiErr: unknown = null;
     const modelErrorDetails: string[] = [];
     let timedOut = false;
+    let anyMinuteQuotaHit = false;
+    let anyDailyQuotaHit = false;
+    let bestRetryAfterSeconds: number | null = null;
 
     const extractCompactErrorDetail = (raw: string): string => {
       const noKey = raw
@@ -374,12 +383,28 @@ export default async function handler(req: Request): Promise<Response> {
       return compact.slice(0, 200);
     };
 
+    const parseRetryAfterSeconds = (raw: string): number | null => {
+      const matchRetryIn = raw.match(/retry in\s*([\d.]+)\s*s/i);
+      if (matchRetryIn?.[1]) {
+        const parsed = Math.ceil(Number(matchRetryIn[1]));
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      const matchDelay = raw.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+      if (matchDelay?.[1]) {
+        const parsed = Math.ceil(Number(matchDelay[1]));
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return null;
+    };
+
     for (const modelName of modelsToTry) {
       const remainingMs = NETLIFY_DEADLINE_MS - (Date.now() - startedAt);
       if (remainingMs < 1500) {
         timedOut = true;
         break;
       }
+      const attemptTimeoutMs =
+        modelName === 'gemini-3.1-flash-lite' ? Math.min(remainingMs, 6400) : remainingMs;
 
       try {
         response = await withTimeout(
@@ -518,7 +543,7 @@ export default async function handler(req: Request): Promise<Response> {
               },
             },
           }),
-          remainingMs,
+          attemptTimeoutMs,
         );
         if (response) break;
       } catch (apiErr) {
@@ -531,6 +556,20 @@ export default async function handler(req: Request): Promise<Response> {
         modelErrorDetails.push(`${modelName}: ${extractCompactErrorDetail(msg)}`);
         const isQuotaOrRate =
           msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota');
+        if (isQuotaOrRate) {
+          const retrySec = parseRetryAfterSeconds(msg);
+          if (retrySec !== null) {
+            bestRetryAfterSeconds =
+              bestRetryAfterSeconds === null ? retrySec : Math.min(bestRetryAfterSeconds, retrySec);
+          }
+          const isZero = /limit\s*[:=]\s*['"]?0\b|"quotaValue"\s*:\s*"0"/i.test(msg);
+          const isDaily = /perday|per_day|requests_per_day|\brpd\b/i.test(msg);
+          if (isZero || isDaily) {
+            anyDailyQuotaHit = true;
+          } else {
+            anyMinuteQuotaHit = true;
+          }
+        }
         const isTransient =
           msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand');
         const isModelNotFound = msg.includes('404') || msg.includes('NOT_FOUND');
@@ -568,21 +607,24 @@ export default async function handler(req: Request): Promise<Response> {
     if (!response) {
       const lastMsg = lastApiErr instanceof Error ? lastApiErr.message : String(lastApiErr ?? '');
       const combinedDetails = modelErrorDetails.join(' | ').slice(0, 420);
-      if (lastMsg.includes('429') || lastMsg.includes('RESOURCE_EXHAUSTED') || lastMsg.includes('quota')) {
+      if (anyMinuteQuotaHit || anyDailyQuotaHit || lastMsg.includes('429') || lastMsg.includes('RESOURCE_EXHAUSTED') || lastMsg.includes('quota')) {
+        // Only classify as non-retryable daily exhaustion if NO model hit a recoverable per-minute limit
+        const isEffectiveDaily = !anyMinuteQuotaHit && anyDailyQuotaHit;
         const isZeroQuota =
-          /limit\s*[:=]\s*['"]?0\b/i.test(lastMsg) ||
-          /"quotaValue"\s*:\s*"0"/i.test(lastMsg) ||
-          /limit\s*[:=]\s*['"]?0\b/i.test(combinedDetails);
-        const isDailyLimit = /perday|per_day|daily/i.test(lastMsg) || /perday|per_day|daily/i.test(combinedDetails);
+          isEffectiveDaily &&
+          (/limit\s*[:=]\s*['"]?0\b/i.test(lastMsg) ||
+            /"quotaValue"\s*:\s*"0"/i.test(lastMsg) ||
+            /limit\s*[:=]\s*['"]?0\b/i.test(combinedDetails));
         const reasonSuffix = combinedDetails ? ` (${combinedDetails})` : '';
         return jsonResponse(
           {
-            quotaScope: isZeroQuota || isDailyLimit ? 'daily' : 'minute',
+            quotaScope: isEffectiveDaily ? 'daily' : 'minute',
+            ...(bestRetryAfterSeconds !== null ? { retryAfterSeconds: bestRetryAfterSeconds } : {}),
             error: isZeroQuota
               ? `This Google project has 0 free Gemini quota (make sure you create a key in a NEW project at aistudio.google.com/apikey or enable billing).${reasonSuffix}`
-              : isDailyLimit
+              : isEffectiveDaily
                 ? `Daily AI free-tier request limit reached for today on this Google project. Create a key in a NEW project at aistudio.google.com/apikey or wait for daily reset.${reasonSuffix}`
-                : `AI per-minute rate limit reached temporarily. Please wait 30–60 seconds and try again.${reasonSuffix}`,
+                : `AI per-minute rate limit reached temporarily. Waiting automatically before resuming...${reasonSuffix}`,
           },
           429,
         );

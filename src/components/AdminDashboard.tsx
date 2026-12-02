@@ -1017,7 +1017,7 @@ export function AdminDashboard() {
         </div>
       </header>
 
-      <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6 flex-1">
+      <main className="max-w-7xl w-full min-w-0 mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6 flex-1">
         {/* Mobile Section Tabs */}
         <nav aria-label="Admin sections" className="grid grid-cols-2 gap-2 md:hidden">
           <button
@@ -1078,8 +1078,8 @@ export function AdminDashboard() {
         </nav>
 
         {/* Quick Action Strip */}
-        <div className="bg-gradient-to-r from-blue-50/70 via-white to-amber-50/70 border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
+        <div className="bg-gradient-to-r from-blue-50/70 via-white to-amber-50/70 border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="min-w-0">
             <h1 className="font-display text-base sm:text-lg font-bold text-slate-900">
               Examination Control Center
             </h1>
@@ -1087,7 +1087,7 @@ export function AdminDashboard() {
               Build class-wise MCQ papers (9th, 10th, 1st A, 2nd Year), verify accounts, and release results.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-start lg:justify-end gap-2 flex-1 min-w-0">
             <button
               type="button"
               onClick={() => setActiveTab('tests')}
@@ -1918,12 +1918,12 @@ export function AdminDashboard() {
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                        <th className="py-3 px-4">Title</th>
-                        <th className="py-3 px-4">Class · Subject</th>
-                        <th className="py-3 px-4">Author</th>
-                        <th className="py-3 px-4">Result Mode</th>
-                        <th className="py-3 px-4">Status</th>
-                        <th className="py-3 px-4 text-right">Actions</th>
+                        <th className="py-3 px-3">Title</th>
+                        <th className="py-3 px-3">Class · Subject</th>
+                        <th className="py-3 px-3">Author</th>
+                        <th className="py-3 px-3">Result Mode</th>
+                        <th className="py-3 px-3">Status</th>
+                        <th className="py-3 px-3 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 text-sm">
@@ -1940,8 +1940,8 @@ export function AdminDashboard() {
                         const isScheduled = !Number.isNaN(startMs) && startMs > now;
                         return (
                         <tr key={t.id} className="hover:bg-slate-50">
-                          <td className="py-3 px-4 font-medium text-slate-900">
-                            <div>{t.title}</div>
+                          <td className="py-3 px-3 font-medium text-slate-900 min-w-[180px] max-w-[260px]">
+                            <div className="leading-snug break-words">{t.title}</div>
                             <div className="text-[11px] font-normal text-slate-500 mt-0.5 tabular-nums">
                               {t.board === 'punjab_ptb' ? 'Punjab PTB' : 'Federal NBF'} · {mcqCount} MCQs
                               {shortCount > 0 ? ` · ${shortCount} Short` : ''}
@@ -1953,16 +1953,16 @@ export function AdminDashboard() {
                               ) : null}
                             </div>
                           </td>
-                          <td className="py-3 px-4 text-slate-600">
-                            <div>{t.grade} · {t.subject}</div>
+                          <td className="py-3 px-3 text-slate-600 text-xs sm:text-sm">
+                            <div className="font-medium text-slate-800">{t.grade} · {t.subject}</div>
                             <div className="text-[11px] text-slate-500">
                               Permitted: {permittedClasses.join(', ')}
                             </div>
                           </td>
-                          <td className="py-3 px-4 text-slate-600">
+                          <td className="py-3 px-3 text-slate-600 text-xs sm:text-sm">
                             {t.createdByName} ({t.createdByRole})
                           </td>
-                          <td className="py-3 px-4">
+                          <td className="py-3 px-3">
                             <select
                               value={t.deliveryMode}
                               onChange={(e) =>
@@ -1971,7 +1971,7 @@ export function AdminDashboard() {
                                   e.target.value as TestDeliveryOverride,
                                 )
                               }
-                              className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                              className="w-full max-w-[165px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
                             >
                               <option value="inherit">Inherit Global</option>
                               <option value="instant">Option 1: Instant</option>
@@ -1979,7 +1979,7 @@ export function AdminDashboard() {
                               <option value="instant_per_question">Option 3: Live Check (Green/Red)</option>
                             </select>
                           </td>
-                          <td className="py-3 px-4">
+                          <td className="py-3 px-3 min-w-[140px]">
                             {t.isActive ? (
                               isExpired ? (
                                 <span className="text-xs font-semibold text-red-700">Expired (Auto-Hidden)</span>
@@ -2002,76 +2002,79 @@ export function AdminDashboard() {
                               </div>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right space-x-2.5 whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSchedulingState({
-                                  test: t,
-                                  expiredNotice: isExpired,
-                                })
-                              }
-                              className="px-2.5 py-1 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <CalendarClock className="w-3.5 h-3.5" /> Set Time / Access
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingTest(t)}
-                              className="px-2.5 py-1 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Pencil className="w-3.5 h-3.5" /> Edit Questions
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPrintingTest(t)}
-                              className="text-xs font-semibold text-slate-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Printer className="w-3.5 h-3.5" /> Print Paper
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPreviewTest(t)}
-                              className="text-xs font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" /> Preview
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isExpired) {
+                          <td className="py-3 px-3 text-right align-middle">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 min-w-[235px] max-w-[290px] ml-auto">
+                              <button
+                                type="button"
+                                onClick={() =>
                                   setSchedulingState({
                                     test: t,
-                                    initialActive: true,
-                                    expiredNotice: true,
-                                  });
-                                } else {
-                                  void toggleTestActiveStatus(t.id, !t.isActive);
+                                    expiredNotice: isExpired,
+                                  })
                                 }
-                              }}
-                              className="text-xs font-semibold text-slate-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              {isExpired ? (
-                                <>
-                                  <PlayCircle className="w-3.5 h-3.5 text-emerald-700" /> Re-Activate &amp; Set Time
-                                </>
-                              ) : t.isActive ? (
-                                <>
-                                  <PauseCircle className="w-3.5 h-3.5" /> Pause
-                                </>
-                              ) : (
-                                <>
-                                  <PlayCircle className="w-3.5 h-3.5" /> Activate
-                                </>
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void deleteMCQTest(t.id)}
-                              className="text-xs font-semibold text-red-600 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" /> Delete
-                            </button>
+                                className="px-2 py-1 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <CalendarClock className="w-3.5 h-3.5" /> Set Time / Access
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingTest(t)}
+                                className="px-2 py-1 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" /> Edit Questions
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPrintingTest(t)}
+                                className="px-2 py-1 text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" /> Print Paper
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPreviewTest(t)}
+                                className="px-2 py-1 text-xs font-semibold text-blue-700 bg-blue-50/70 hover:bg-blue-100 border border-blue-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" /> Preview
+                              </button>
+                              <button
+                                type="button"
+                                title={isExpired ? 'Re-Activate & Set Time' : undefined}
+                                onClick={() => {
+                                  if (isExpired) {
+                                    setSchedulingState({
+                                      test: t,
+                                      initialActive: true,
+                                      expiredNotice: true,
+                                    });
+                                  } else {
+                                    void toggleTestActiveStatus(t.id, !t.isActive);
+                                  }
+                                }}
+                                className="px-2 py-1 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                {isExpired ? (
+                                  <>
+                                    <PlayCircle className="w-3.5 h-3.5 text-emerald-700" /> Re-Activate
+                                  </>
+                                ) : t.isActive ? (
+                                  <>
+                                    <PauseCircle className="w-3.5 h-3.5" /> Pause
+                                  </>
+                                ) : (
+                                  <>
+                                    <PlayCircle className="w-3.5 h-3.5" /> Activate
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void deleteMCQTest(t.id)}
+                                className="px-2 py-1 text-xs font-semibold text-red-700 bg-red-50/70 hover:bg-red-100 border border-red-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Delete
+                              </button>
+                            </div>
                           </td>
                         </tr>
                         );
