@@ -50,10 +50,70 @@ function shuffleQuestionOptions(q: MCQQuestion, rng: () => number): MCQQuestion 
   };
 }
 
+function getQuestionScenarioKey(q: MCQQuestion): string {
+  const text = (q.scenarioText ?? '').trim();
+  if (!text) return '';
+  const id = (q.scenarioId ?? '').trim();
+  return id || `scen:${text}`;
+}
+
+export interface McqRenderSegment {
+  type: 'general' | 'scenario';
+  scenarioNumber?: number;
+  scenarioTitle?: string;
+  scenarioText?: string;
+  items: Array<{ q: MCQQuestion; index: number }>;
+}
+
+export function groupMcqsForRender(questions: MCQQuestion[]): McqRenderSegment[] {
+  const segments: McqRenderSegment[] = [];
+  let scenarioCounter = 0;
+  let activeKey = '';
+
+  questions.forEach((q, index) => {
+    const scenText = (q.scenarioText ?? '').trim();
+    const key = getQuestionScenarioKey(q);
+
+    if (!key || !scenText) {
+      activeKey = '';
+      const last = segments[segments.length - 1];
+      if (last && last.type === 'general') {
+        last.items.push({ q, index });
+      } else {
+        segments.push({ type: 'general', items: [{ q, index }] });
+      }
+      return;
+    }
+
+    const last = segments[segments.length - 1];
+    if (last && last.type === 'scenario' && key === activeKey) {
+      last.items.push({ q, index });
+    } else {
+      scenarioCounter += 1;
+      activeKey = key;
+      segments.push({
+        type: 'scenario',
+        scenarioNumber: scenarioCounter,
+        scenarioTitle: (q.scenarioTitle ?? '').trim() || undefined,
+        scenarioText: scenText,
+        items: [{ q, index }],
+      });
+    }
+  });
+
+  return segments;
+}
+
 /**
  * Converts a single MCQ list into 4 separate Paper Sets (A, B, C, D).
  * Every set contains the exact same MCQs; Set A keeps original order while
  * Sets B, C, and D shuffle the question sequence into distinct permutations.
+ *
+ * When Scenario-Based MCQ sets exist (e.g. FBISE 50/50 STEM papers):
+ * - All standalone General MCQs stay in the first section (shuffled only among themselves).
+ * - Each Scenario Set (e.g. 4 linked MCQs sharing a scenario passage) stays grouped intact
+ *   under its scenario passage; Scenario Set order and/or question order inside each set
+ *   are shuffled across Sets B, C, and D without ever breaking or mixing scenario groups.
  */
 export function buildFourMcqSets(
   sourceQuestions: MCQQuestion[],
@@ -67,32 +127,107 @@ export function buildFourMcqSets(
   const shouldShuffleOptions = Boolean(options?.shuffleOptions);
   const baseIndices = Array.from({ length: n }, (_, i) => i);
 
+  // Partition into General indices and contiguous Scenario Blocks
+  const generalIndices: number[] = [];
+  const scenarioBlocks: number[][] = [];
+  let activeScenarioKey = '';
+
+  for (let i = 0; i < n; i += 1) {
+    const key = getQuestionScenarioKey(sourceQuestions[i]);
+    if (!key) {
+      generalIndices.push(i);
+      activeScenarioKey = '';
+    } else if (scenarioBlocks.length > 0 && key === activeScenarioKey) {
+      scenarioBlocks[scenarioBlocks.length - 1].push(i);
+    } else {
+      scenarioBlocks.push([i]);
+      activeScenarioKey = key;
+    }
+  }
+
+  const hasScenarioBlocks = scenarioBlocks.length > 0;
   const usedSignatures = new Set<string>([baseIndices.join(',')]);
   const usedFirstIndices = new Set<number>(n > 0 ? [baseIndices[0]] : []);
 
   const pickDistinctOrder = (setOffset: number): number[] => {
     if (n <= 1) return [...baseIndices];
-    let bestCandidate = [...baseIndices];
+
+    if (!hasScenarioBlocks) {
+      let bestCandidate = [...baseIndices];
+
+      for (let attempt = 0; attempt < 24; attempt += 1) {
+        const rng = createSeededRng(seedBase * 7919 + setOffset * 104729 + attempt * 997);
+        const candidate = shuffleArrayWithRng(baseIndices, rng);
+        const signature = candidate.join(',');
+
+        const firstFresh = n < 4 || !usedFirstIndices.has(candidate[0]);
+        if (!usedSignatures.has(signature) && firstFresh) {
+          usedSignatures.add(signature);
+          usedFirstIndices.add(candidate[0]);
+          return candidate;
+        }
+        bestCandidate = candidate;
+      }
+
+      if (usedSignatures.has(bestCandidate.join(','))) {
+        const shift = Math.max(1, setOffset % n);
+        bestCandidate = [...baseIndices.slice(shift), ...baseIndices.slice(0, shift)];
+      }
+      usedSignatures.add(bestCandidate.join(','));
+      if (bestCandidate.length > 0) usedFirstIndices.add(bestCandidate[0]);
+      return bestCandidate;
+    }
+
+    // Scenario-aware permutation:
+    // 1) Keep General MCQs first, shuffled among generalIndices only
+    // 2) Keep each Scenario block intact, shuffling block sequence & questions inside each block
+    let bestCandidate: number[] = [];
 
     for (let attempt = 0; attempt < 24; attempt += 1) {
       const rng = createSeededRng(seedBase * 7919 + setOffset * 104729 + attempt * 997);
-      const candidate = shuffleArrayWithRng(baseIndices, rng);
-      const signature = candidate.join(',');
+      const shuffledGeneral =
+        generalIndices.length > 1
+          ? shuffleArrayWithRng(generalIndices, rng)
+          : [...generalIndices];
 
-      // Prefer a permutation that wasn't used AND starts with a different Q#1 when n >= 4
-      const firstFresh = n < 4 || !usedFirstIndices.has(candidate[0]);
-      if (!usedSignatures.has(signature) && firstFresh) {
+      const blockIndices = Array.from({ length: scenarioBlocks.length }, (_, i) => i);
+      const shuffledBlockOrder =
+        scenarioBlocks.length > 1
+          ? shuffleArrayWithRng(blockIndices, rng)
+          : blockIndices;
+
+      const shuffledScenarioMcqs = shuffledBlockOrder.flatMap((blockIdx) => {
+        const block = scenarioBlocks[blockIdx];
+        return block.length > 1 ? shuffleArrayWithRng(block, rng) : [...block];
+      });
+
+      const candidate = [...shuffledGeneral, ...shuffledScenarioMcqs];
+      const signature = candidate.join(',');
+      const firstGeneralFresh =
+        generalIndices.length < 4 ||
+        candidate.length === 0 ||
+        !usedFirstIndices.has(candidate[0]);
+
+      if (!usedSignatures.has(signature) && firstGeneralFresh) {
         usedSignatures.add(signature);
-        usedFirstIndices.add(candidate[0]);
+        if (candidate.length > 0) usedFirstIndices.add(candidate[0]);
         return candidate;
       }
       bestCandidate = candidate;
     }
 
-    // Fallback: rotate by offset if random attempts collided on very small lists (e.g. n = 2 or 3)
     if (usedSignatures.has(bestCandidate.join(','))) {
-      const shift = Math.max(1, setOffset % n);
-      bestCandidate = [...baseIndices.slice(shift), ...baseIndices.slice(0, shift)];
+      const gShift = generalIndices.length > 1 ? setOffset % generalIndices.length : 0;
+      const rotatedGeneral =
+        gShift > 0
+          ? [...generalIndices.slice(gShift), ...generalIndices.slice(0, gShift)]
+          : [...generalIndices];
+      const bShift = scenarioBlocks.length > 1 ? setOffset % scenarioBlocks.length : 0;
+      const rotatedBlocks =
+        bShift > 0
+          ? [...scenarioBlocks.slice(bShift), ...scenarioBlocks.slice(0, bShift)]
+          : [...scenarioBlocks];
+      bestCandidate = [...rotatedGeneral, ...rotatedBlocks.flat()];
     }
     usedSignatures.add(bestCandidate.join(','));
     if (bestCandidate.length > 0) usedFirstIndices.add(bestCandidate[0]);

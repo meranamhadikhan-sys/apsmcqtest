@@ -22,7 +22,7 @@ import {
 import html2canvas from 'html2canvas-pro';
 import { jsPDF } from 'jspdf';
 import { getMonogramForWordExport } from './apsacsMonogram';
-import type { GeneratedMcqSet } from './mcqSets';
+import { GeneratedMcqSet, groupMcqsForRender } from './mcqSets';
 import {
   BOARD_PRINT_LABELS,
   ExamBoard,
@@ -1685,91 +1685,143 @@ function appendHeaderAndMcqsToWord(ctx: HeaderAndMcqsWordContext): void {
       );
     }
 
+    const segments = groupMcqsForRender(questions);
+
+    const buildWordScenarioParagraphs = (seg: ReturnType<typeof groupMcqsForRender>[number]): Paragraph[] => {
+      if (seg.type !== 'scenario' || !seg.scenarioText) return [];
+      const firstNum = (seg.items[0]?.index ?? 0) + 1;
+      const lastNum = (seg.items[seg.items.length - 1]?.index ?? 0) + 1;
+      const scenIsRtl = isRtlSubject || hasRtlScript(seg.scenarioText);
+      const scenFont = scenIsRtl ? 'Tahoma' : 'Calibri';
+      const titleLabel = `Scenario ${seg.scenarioNumber} (Q.${firstNum}–Q.${lastNum})${
+        seg.scenarioTitle ? `: ${seg.scenarioTitle}` : ''
+      }`;
+      return [
+        new Paragraph({
+          keepNext: true,
+          bidirectional: scenIsRtl,
+          alignment: scenIsRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+          shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'EEF2FF' },
+          border: {
+            top: { style: BorderStyle.SINGLE, size: 6, color: '64748B' },
+            bottom: { style: BorderStyle.SINGLE, size: 6, color: '64748B' },
+            left: { style: BorderStyle.SINGLE, size: 6, color: '64748B' },
+            right: { style: BorderStyle.SINGLE, size: 6, color: '64748B' },
+          },
+          spacing: { before: compactLayout ? 60 : 100, after: compactLayout ? 40 : 60 },
+          children: [
+            new TextRun({
+              text: `${titleLabel}\n`,
+              bold: true,
+              size: qFontSize,
+              color: '0F172A',
+              font: 'Calibri',
+            }),
+            new TextRun({
+              text: seg.scenarioText,
+              size: qFontSize - 1,
+              color: '1E293B',
+              font: scenFont,
+              rightToLeft: scenIsRtl,
+            }),
+          ],
+        }),
+      ];
+    };
+
     if (twoColumnMcqs) {
-      const mcqPairRows: TableRow[] = [];
-      for (let i = 0; i < questions.length; i += 2) {
-        const leftQ = questions[i];
-        const rightQ = questions[i + 1];
+      segments.forEach((seg) => {
+        if (seg.type === 'scenario') {
+          children.push(...buildWordScenarioParagraphs(seg));
+        }
 
-        const buildMcqCellParagraphs = (qItem: MCQQuestion | undefined, num: number): Paragraph[] => {
-          if (!qItem) return [new Paragraph({ children: [] })];
-          const optLine1 = [0, 1]
-            .filter((idx) => qItem.options[idx] !== undefined)
-            .map((idx) => `${optionTag(idx)}${qItem.options[idx]}`)
-            .join('    ');
-          const optLine2 = [2, 3]
-            .filter((idx) => qItem.options[idx] !== undefined)
-            .map((idx) => `${optionTag(idx)}${qItem.options[idx]}`)
-            .join('    ');
+        const mcqPairRows: TableRow[] = [];
+        for (let i = 0; i < seg.items.length; i += 2) {
+          const leftEntry = seg.items[i];
+          const rightEntry = seg.items[i + 1];
 
-          return [
-            new Paragraph({
-              spacing: { before: 30, after: 15 },
+          const buildMcqCellParagraphs = (entry: { q: MCQQuestion; index: number } | undefined): Paragraph[] => {
+            if (!entry) return [new Paragraph({ children: [] })];
+            const qItem = entry.q;
+            const num = entry.index + 1;
+            const optLine1 = [0, 1]
+              .filter((idx) => qItem.options[idx] !== undefined)
+              .map((idx) => `${optionTag(idx)}${qItem.options[idx]}`)
+              .join('    ');
+            const optLine2 = [2, 3]
+              .filter((idx) => qItem.options[idx] !== undefined)
+              .map((idx) => `${optionTag(idx)}${qItem.options[idx]}`)
+              .join('    ');
+
+            return [
+              new Paragraph({
+                spacing: { before: 30, after: 15 },
+                children: [
+                  new TextRun({ text: `${num}. `, bold: true, size: qFontSize, color: '0F172A', font: 'Calibri' }),
+                  new TextRun({ text: qItem.prompt, bold: true, size: qFontSize, color: '0F172A', font: 'Calibri' }),
+                ],
+              }),
+              new Paragraph({
+                indent: { left: convertInchesToTwip(0.16) },
+                spacing: { before: 0, after: 10 },
+                children: [new TextRun({ text: optLine1, size: optFontSize, color: '1E293B', font: 'Calibri' })],
+              }),
+              ...(optLine2
+                ? [
+                    new Paragraph({
+                      indent: { left: convertInchesToTwip(0.16) },
+                      spacing: { before: 0, after: 30 },
+                      children: [new TextRun({ text: optLine2, size: optFontSize, color: '1E293B', font: 'Calibri' })],
+                    }),
+                  ]
+                : []),
+            ];
+          };
+
+          mcqPairRows.push(
+            new TableRow({
+              cantSplit: true,
               children: [
-                new TextRun({ text: `${num}. `, bold: true, size: qFontSize, color: '0F172A', font: 'Calibri' }),
-                new TextRun({ text: qItem.prompt, bold: true, size: qFontSize, color: '0F172A', font: 'Calibri' }),
+                new TableCell({
+                  width: { size: 49, type: WidthType.PERCENTAGE },
+                  borders: {
+                    top: NO_CELL_BORDERS.top,
+                    left: NO_CELL_BORDERS.left,
+                    right: NO_CELL_BORDERS.right,
+                    bottom: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
+                  },
+                  margins: { top: 20, bottom: 25, left: 40, right: 80 },
+                  children: buildMcqCellParagraphs(leftEntry),
+                }),
+                new TableCell({
+                  width: { size: 2, type: WidthType.PERCENTAGE },
+                  borders: NO_CELL_BORDERS,
+                  children: [new Paragraph({ children: [] })],
+                }),
+                new TableCell({
+                  width: { size: 49, type: WidthType.PERCENTAGE },
+                  borders: {
+                    top: NO_CELL_BORDERS.top,
+                    left: NO_CELL_BORDERS.left,
+                    right: NO_CELL_BORDERS.right,
+                    bottom: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
+                  },
+                  margins: { top: 20, bottom: 25, left: 80, right: 40 },
+                  children: buildMcqCellParagraphs(rightEntry),
+                }),
               ],
             }),
-            new Paragraph({
-              indent: { left: convertInchesToTwip(0.16) },
-              spacing: { before: 0, after: 10 },
-              children: [new TextRun({ text: optLine1, size: optFontSize, color: '1E293B', font: 'Calibri' })],
-            }),
-            ...(optLine2
-              ? [
-                  new Paragraph({
-                    indent: { left: convertInchesToTwip(0.16) },
-                    spacing: { before: 0, after: 30 },
-                    children: [new TextRun({ text: optLine2, size: optFontSize, color: '1E293B', font: 'Calibri' })],
-                  }),
-                ]
-              : []),
-          ];
-        };
+          );
+        }
 
-        mcqPairRows.push(
-          new TableRow({
-            cantSplit: true,
-            children: [
-              new TableCell({
-                width: { size: 49, type: WidthType.PERCENTAGE },
-                borders: {
-                  top: NO_CELL_BORDERS.top,
-                  left: NO_CELL_BORDERS.left,
-                  right: NO_CELL_BORDERS.right,
-                  bottom: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
-                },
-                margins: { top: 20, bottom: 25, left: 40, right: 80 },
-                children: buildMcqCellParagraphs(leftQ, i + 1),
-              }),
-              new TableCell({
-                width: { size: 2, type: WidthType.PERCENTAGE },
-                borders: NO_CELL_BORDERS,
-                children: [new Paragraph({ children: [] })],
-              }),
-              new TableCell({
-                width: { size: 49, type: WidthType.PERCENTAGE },
-                borders: {
-                  top: NO_CELL_BORDERS.top,
-                  left: NO_CELL_BORDERS.left,
-                  right: NO_CELL_BORDERS.right,
-                  bottom: { style: BorderStyle.SINGLE, size: 2, color: 'E2E8F0' },
-                },
-                margins: { top: 20, bottom: 25, left: 80, right: 40 },
-                children: buildMcqCellParagraphs(rightQ, i + 2),
-              }),
-            ],
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            layout: TableLayoutType.FIXED,
+            rows: mcqPairRows,
           }),
         );
-      }
-
-      children.push(
-        new Table({
-          width: { size: 100, type: WidthType.PERCENTAGE },
-          layout: TableLayoutType.FIXED,
-          rows: mcqPairRows,
-        }),
-      );
+      });
     } else if (isOfficial) {
       const mcqHeaderBorders = {
         top: { style: BorderStyle.SINGLE, size: 6, color: '475569' },
@@ -1818,7 +1870,74 @@ function appendHeaderAndMcqsToWord(ctx: HeaderAndMcqsWordContext): void {
         }),
       ];
 
-      questions.forEach((q, idx) => {
+      segments.forEach((seg) => {
+        if (seg.type === 'scenario' && seg.scenarioText) {
+          const segStartNum = (seg.items[0]?.index ?? 0) + 1;
+          const segEndNum = (seg.items[seg.items.length - 1]?.index ?? 0) + 1;
+          const scenIsRtl = isRtlSubject || hasRtlScript(seg.scenarioText);
+          const scenFont = scenIsRtl ? 'Tahoma' : 'Calibri';
+          const scenTitleText = `Scenario ${seg.scenarioNumber} (Q.${segStartNum}–Q.${segEndNum})${
+            seg.scenarioTitle ? `: ${seg.scenarioTitle}` : ''
+          }`;
+
+          fbiseMcqRows.push(
+            new TableRow({
+              cantSplit: true,
+              children: [
+                new TableCell({
+                  columnSpan: 7,
+                  width: { size: 100, type: WidthType.PERCENTAGE },
+                  shading: {
+                    type: ShadingType.CLEAR,
+                    color: 'auto',
+                    fill: isApsacs ? 'F1F5F9' : 'EEF2FF',
+                  },
+                  borders: {
+                    top: { style: BorderStyle.SINGLE, size: 4, color: '64748B' },
+                    bottom: { style: BorderStyle.SINGLE, size: 4, color: '64748B' },
+                    left: { style: BorderStyle.SINGLE, size: 6, color: '64748B' },
+                    right: { style: BorderStyle.SINGLE, size: 6, color: '64748B' },
+                  },
+                  margins: { top: compactLayout ? 40 : 60, bottom: compactLayout ? 40 : 60, left: 70, right: 70 },
+                  children: [
+                    new Paragraph({
+                      keepNext: true,
+                      bidirectional: scenIsRtl,
+                      alignment: scenIsRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+                      spacing: { before: 0, after: 20 },
+                      children: [
+                        new TextRun({
+                          text: scenTitleText,
+                          bold: true,
+                          size: qFontSize,
+                          color: '0F172A',
+                          font: 'Calibri',
+                        }),
+                      ],
+                    }),
+                    new Paragraph({
+                      keepNext: true,
+                      bidirectional: scenIsRtl,
+                      alignment: scenIsRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+                      spacing: { before: 0, after: 0 },
+                      children: [
+                        new TextRun({
+                          text: seg.scenarioText,
+                          size: qFontSize - 1,
+                          color: '1E293B',
+                          font: scenFont,
+                          rightToLeft: scenIsRtl,
+                        }),
+                      ],
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          );
+        }
+
+        seg.items.forEach(({ q, index: idx }) => {
         const rowIsRtl = isRtlSubject || hasRtlScript(q.prompt) || q.options.some((o) => hasRtlScript(o));
         const textFont = rowIsRtl ? 'Tahoma' : 'Calibri';
         const totalOptionChars = q.options.reduce((sum, opt) => sum + opt.trim().length, 0);
@@ -2024,6 +2143,7 @@ function appendHeaderAndMcqsToWord(ctx: HeaderAndMcqsWordContext): void {
             children: [serialCell, ...middleCells, bubblesCell],
           }),
         );
+        });
       });
 
       children.push(
@@ -2034,7 +2154,11 @@ function appendHeaderAndMcqsToWord(ctx: HeaderAndMcqsWordContext): void {
         }),
       );
     } else {
-      questions.forEach((q, idx) => {
+      segments.forEach((seg) => {
+        if (seg.type === 'scenario') {
+          children.push(...buildWordScenarioParagraphs(seg));
+        }
+        seg.items.forEach(({ q, index: idx }) => {
         children.push(
           new Paragraph({
             keepNext: true,
@@ -2133,6 +2257,7 @@ function appendHeaderAndMcqsToWord(ctx: HeaderAndMcqsWordContext): void {
             rows: optionRows,
           }),
         );
+        });
       });
     }
 

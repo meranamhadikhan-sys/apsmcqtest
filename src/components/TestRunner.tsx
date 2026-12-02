@@ -1348,6 +1348,37 @@ export function TestRunner({
                 </button>
               </div>
 
+              {(() => {
+                const scenText = (activeQ.scenarioText ?? '').trim();
+                if (!scenText) return null;
+                const scenKey = (activeQ.scenarioId ?? '').trim() || scenText;
+                let scenStart = currentIdx;
+                while (scenStart > 0) {
+                  const prevQ = test.questions[scenStart - 1];
+                  const prevKey =
+                    (prevQ?.scenarioId ?? '').trim() || (prevQ?.scenarioText ?? '').trim();
+                  if (prevKey === scenKey) scenStart -= 1;
+                  else break;
+                }
+                let scenEnd = currentIdx;
+                while (scenEnd + 1 < test.questions.length) {
+                  const nextQ = test.questions[scenEnd + 1];
+                  const nextKey =
+                    (nextQ?.scenarioId ?? '').trim() || (nextQ?.scenarioText ?? '').trim();
+                  if (nextKey === scenKey) scenEnd += 1;
+                  else break;
+                }
+                return (
+                  <div className="mb-5 p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-1.5">
+                    <div className="text-xs font-bold uppercase tracking-wider text-indigo-900">
+                      Scenario Context (MCQs {scenStart + 1}–{scenEnd + 1})
+                      {activeQ.scenarioTitle ? `: ${activeQ.scenarioTitle}` : ''}
+                    </div>
+                    <p className="text-sm text-slate-800 leading-relaxed">{scenText}</p>
+                  </div>
+                );
+              })()}
+
               <h2 className="text-lg sm:text-xl font-medium text-slate-900 leading-relaxed mb-6">
                 {activeQ.prompt}
               </h2>

@@ -38,6 +38,7 @@ import {
   FBISE_PATTERN_MODES,
   FbisePatternMode,
   formatDurationHoursMin,
+  getFbiseMcqSplit,
   getOfficialPattern,
 } from '../data/fbisePatterns';
 import {
@@ -212,6 +213,20 @@ export function TestGeneratorPanel({
   }, [editingTest, initialPattern.sectionATimeMinutes]);
 
   const activeOfficialPattern = getOfficialPattern(board, grade, subject, patternMode);
+  const activeMcqSplit = getFbiseMcqSplit(
+    board,
+    grade,
+    subject,
+    patternMode,
+    activeOfficialPattern.mcqCount,
+  );
+  const plannedMcqSplit = getFbiseMcqSplit(
+    board,
+    grade,
+    subject,
+    patternMode,
+    questionCount,
+  );
 
   function applyPatternToForm(
     targetBoard: ExamBoard,
@@ -291,6 +306,13 @@ export function TestGeneratorPanel({
           syllabusChapters: visibleChapters,
           difficulty,
           questionCount,
+          ...(plannedMcqSplit.scenarioCount > 0
+            ? {
+                generalMcqCount: plannedMcqSplit.generalCount,
+                scenarioMcqCount: plannedMcqSplit.scenarioCount,
+                mcqsPerScenario: plannedMcqSplit.mcqsPerScenario,
+              }
+            : {}),
           shortQuestionCount,
           longQuestionCount,
           includeShortOr,
@@ -370,8 +392,11 @@ export function TestGeneratorPanel({
               .filter(Boolean);
 
     try {
+      const targetMcq = type === 'mcq' ? questions[index] : undefined;
       const targetShort = type === 'short' ? shortQuestions[index] : undefined;
       const targetLong = type === 'long' ? longQuestions[index] : undefined;
+      const targetScenarioText = (targetMcq?.scenarioText ?? '').trim();
+      const targetScenarioTitle = (targetMcq?.scenarioTitle ?? '').trim();
       const res = await generateMCQsFromServer({
         board,
         grade,
@@ -383,6 +408,15 @@ export function TestGeneratorPanel({
         questionCount: type === 'mcq' ? 1 : 0,
         shortQuestionCount: type === 'short' ? 1 : 0,
         longQuestionCount: type === 'long' ? 1 : 0,
+        ...(type === 'mcq' && targetScenarioText
+          ? {
+              mcqGenerationMode: 'scenario_set' as const,
+              scenarioPassage: targetScenarioText,
+              ...(targetScenarioTitle ? { scenarioTitle: targetScenarioTitle } : {}),
+            }
+          : type === 'mcq'
+            ? { mcqGenerationMode: 'general_only' as const }
+            : {}),
         includeShortOr: targetShort?.orPrompt !== undefined,
         includeLongOr: targetLong?.orPrompt !== undefined,
         shortMarks: targetShort?.marks ?? marksPerShort,
@@ -396,7 +430,15 @@ export function TestGeneratorPanel({
         if (!replacement) {
           throw new Error('Could not generate a replacement MCQ. Please try again.');
         }
-        setQuestions((prev) => prev.map((item, i) => (i === index ? replacement : item)));
+        const mergedReplacement: MCQQuestion = targetScenarioText
+          ? {
+              ...replacement,
+              scenarioId: targetMcq?.scenarioId || 'scen-1',
+              ...(targetScenarioTitle ? { scenarioTitle: targetScenarioTitle } : {}),
+              scenarioText: targetScenarioText,
+            }
+          : replacement;
+        setQuestions((prev) => prev.map((item, i) => (i === index ? mergedReplacement : item)));
       } else if (type === 'short') {
         const replacement = res.shortQuestions[0];
         if (!replacement) {
@@ -431,6 +473,24 @@ export function TestGeneratorPanel({
     setQuestions((prev) =>
       prev.map((q, i) => (i === idx ? { ...q, ...patch } : q)),
     );
+  }
+
+  function handleUpdateScenarioGroup(
+    startIdx: number,
+    patch: { scenarioTitle?: string; scenarioText?: string },
+  ) {
+    setQuestions((prev) => {
+      const target = prev[startIdx];
+      if (!target) return prev;
+      const targetKey = (target.scenarioId ?? '').trim() || (target.scenarioText ?? '').trim();
+      if (!targetKey) return prev;
+      return prev.map((q, i) => {
+        if (i < startIdx) return q;
+        const qKey = (q.scenarioId ?? '').trim() || (q.scenarioText ?? '').trim();
+        if (qKey !== targetKey) return q;
+        return { ...q, ...patch };
+      });
+    });
   }
 
   function handleUpdateOption(qIdx: number, optIdx: number, value: string) {
@@ -921,6 +981,11 @@ export function TestGeneratorPanel({
               <div className="font-bold text-slate-900 tabular-nums">
                 {activeOfficialPattern.mcqCount} MCQs = {activeOfficialPattern.sectionAMarks} Marks ({activeOfficialPattern.sectionATimeMinutes} Min)
               </div>
+              {activeMcqSplit.scenarioCount > 0 && (
+                <div className="text-[10px] font-semibold text-indigo-700 mt-0.5 tabular-nums">
+                  {activeMcqSplit.generalCount} General + {activeMcqSplit.scenarioCount} Scenario ({activeMcqSplit.scenarioSetsCount} × 4 MCQs)
+                </div>
+              )}
             </div>
             <div className="bg-white border border-slate-200 rounded px-2.5 py-1.5">
               <div className="text-[10px] uppercase font-semibold text-slate-500">Section-B (Q.2)</div>
@@ -1986,23 +2051,98 @@ export function TestGeneratorPanel({
           )}
 
           {/* Section A: MCQs */}
-          {questions.length > 0 && (
-            <div className="space-y-4">
-              <h3 className="font-display text-sm font-bold uppercase tracking-wider text-slate-700">
-                Section A — Multiple Choice Questions ({questions.length})
-              </h3>
-              <div className="space-y-5">
-                {questions.map((q, qIdx) => (
-                  <div
-                    key={qIdx}
-                    className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3"
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2 text-xs text-slate-600 tabular-nums">
-                        <span className="font-semibold text-slate-900">MCQ {qIdx + 1}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{q.topicTag || subject}</span>
-                      </div>
+          {questions.length > 0 && (() => {
+            const totalScenQuestions = questions.filter((item) => Boolean((item.scenarioText ?? '').trim())).length;
+            const totalGeneralQuestions = questions.length - totalScenQuestions;
+            let scenarioCounter = 0;
+
+            return (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-bold uppercase tracking-wider text-slate-700">
+                    Section A — Multiple Choice Questions ({questions.length})
+                  </h3>
+                  {totalScenQuestions > 0 && (
+                    <span className="text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-md tabular-nums">
+                      {totalGeneralQuestions} General + {totalScenQuestions} Scenario-Based
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-5">
+                  {questions.map((q, qIdx) => {
+                    const scenText = (q.scenarioText ?? '').trim();
+                    const prevScenText = qIdx > 0 ? (questions[qIdx - 1]?.scenarioText ?? '').trim() : '';
+                    const scenKey = (q.scenarioId ?? '').trim() || scenText;
+                    const prevScenKey =
+                      qIdx > 0
+                        ? (questions[qIdx - 1]?.scenarioId ?? '').trim() || prevScenText
+                        : '';
+                    const isScenarioStart = Boolean(scenText) && (qIdx === 0 || scenKey !== prevScenKey);
+
+                    let scenarioEndIdx = qIdx;
+                    let currentScenarioNum = 0;
+                    if (isScenarioStart) {
+                      scenarioCounter += 1;
+                      currentScenarioNum = scenarioCounter;
+                      while (scenarioEndIdx + 1 < questions.length) {
+                        const nextQ = questions[scenarioEndIdx + 1];
+                        const nextKey = (nextQ?.scenarioId ?? '').trim() || (nextQ?.scenarioText ?? '').trim();
+                        if (nextKey === scenKey) {
+                          scenarioEndIdx += 1;
+                        } else {
+                          break;
+                        }
+                      }
+                    }
+
+                    return (
+                      <React.Fragment key={qIdx}>
+                        {isScenarioStart && (
+                          <div className="p-4 bg-indigo-50/70 border-2 border-indigo-300 rounded-xl space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold uppercase tracking-wider text-indigo-900">
+                                Scenario {currentScenarioNum} — Linked MCQs (Q.{qIdx + 1} to Q.{scenarioEndIdx + 1})
+                              </span>
+                              <input
+                                type="text"
+                                maxLength={160}
+                                value={q.scenarioTitle ?? ''}
+                                onChange={(e) =>
+                                  handleUpdateScenarioGroup(qIdx, { scenarioTitle: e.target.value })
+                                }
+                                placeholder={`Scenario ${currentScenarioNum} Title...`}
+                                className="sm:w-72 px-2.5 py-1 text-xs font-semibold bg-white border border-indigo-200 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-600 text-indigo-950"
+                              />
+                            </div>
+                            <textarea
+                              rows={3}
+                              value={q.scenarioText ?? ''}
+                              onChange={(e) =>
+                                handleUpdateScenarioGroup(qIdx, { scenarioText: e.target.value })
+                              }
+                              placeholder="Enter scenario / case-study passage shared across these linked MCQs..."
+                              className="w-full px-3 py-2 text-sm bg-white border border-indigo-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600 text-slate-900"
+                            />
+                          </div>
+                        )}
+                        <div
+                          className={`p-4 border rounded-lg space-y-3 ${
+                            scenText
+                              ? 'bg-indigo-50/25 border-indigo-200'
+                              : 'bg-slate-50 border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2 text-xs text-slate-600 tabular-nums">
+                              <span className="font-semibold text-slate-900">MCQ {qIdx + 1}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{q.topicTag || subject}</span>
+                              {scenText && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-indigo-100 text-indigo-800 rounded">
+                                  Scenario MCQ
+                                </span>
+                              )}
+                            </div>
                       <div className="flex items-center gap-2.5">
                         <button
                           type="button"
@@ -2086,10 +2226,13 @@ export function TestGeneratorPanel({
                       className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 text-slate-700"
                     />
                   </div>
-                ))}
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Section B: Short Questions */}
           {shortQuestions.length > 0 && (

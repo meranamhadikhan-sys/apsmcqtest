@@ -35,6 +35,9 @@ interface GeneratedQuestion {
   correctIndex: number;
   explanation: string;
   topicTag: string;
+  scenarioId?: string;
+  scenarioTitle?: string;
+  scenarioText?: string;
 }
 
 interface GeneratedSubjectiveQuestion {
@@ -53,13 +56,40 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
+const NETLIFY_DEADLINE_MS = 8200;
+
+class FunctionTimeoutError extends Error {
+  constructor() {
+    super('Generation timed out before Netlify 10-second limit.');
+    this.name = 'FunctionTimeoutError';
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new FunctionTimeoutError()), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export default async function handler(req: Request): Promise<Response> {
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405);
   }
 
+  const startedAt = Date.now();
+
   try {
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
     if (!apiKey) {
       return jsonResponse({ error: 'GEMINI_API_KEY is not configured on Netlify.' }, 500);
     }
@@ -112,6 +142,22 @@ export default async function handler(req: Request): Promise<Response> {
       typeof body.fbiseExclusionClause === 'string'
         ? body.fbiseExclusionClause.trim().slice(0, 2600)
         : '';
+
+    const mcqGenerationMode =
+      body.mcqGenerationMode === 'general_only' || body.mcqGenerationMode === 'scenario_set'
+        ? body.mcqGenerationMode
+        : undefined;
+    const rawScenarioIndex = Number(body.scenarioIndex);
+    const scenarioIndex =
+      Number.isInteger(rawScenarioIndex) && rawScenarioIndex >= 1 && rawScenarioIndex <= 30
+        ? rawScenarioIndex
+        : 1;
+    const rawScenarioPassage =
+      typeof body.scenarioPassage === 'string' ? body.scenarioPassage.trim().slice(0, 1600) : '';
+    const rawScenarioTitle =
+      typeof body.scenarioTitle === 'string' ? body.scenarioTitle.trim().slice(0, 160) : '';
+    const needsNewScenarioSchema =
+      mcqGenerationMode === 'scenario_set' && questionCount > 0 && !rawScenarioPassage;
 
     if (!VALID_GRADES.includes(grade)) {
       return jsonResponse({ error: 'Invalid grade. Choose 9th, 10th, 1st A, or 2nd Year.' }, 400);
@@ -172,7 +218,7 @@ export default async function handler(req: Request): Promise<Response> {
       : 'Federal Board (FBISE / NBF)';
 
     const nbfChaptersClause =
-      rawSyllabusChapters.length > 0
+      rawSelectedChapters.length === 0 && rawSyllabusChapters.length > 0
         ? `Official ${boardShortName} Units for ${grade} ${subject} (use ONLY these units): ${rawSyllabusChapters.join(' | ')}.`
         : '';
 
@@ -221,9 +267,23 @@ export default async function handler(req: Request): Promise<Response> {
 
     const sectionRequirements: string[] = [];
     if (questionCount > 0) {
-      sectionRequirements.push(
-        `- "questions": Generate exactly ${questionCount} rigorous exam MCQs, each with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-2 sentence explanation, and topicTag.`,
-      );
+      if (mcqGenerationMode === 'scenario_set' && rawScenarioPassage) {
+        sectionRequirements.push(
+          `- "questions": Using strictly the GIVEN SCENARIO PASSAGE below, generate exactly ${questionCount} new MCQ directly based on that scenario (with 4 distinct options without "A)" prefix, accurate correctIndex 0-3, 1-sentence explanation, and topicTag). Do NOT repeat already-generated prompts.\nGIVEN SCENARIO (${rawScenarioTitle || `Scenario ${scenarioIndex}`}): "${rawScenarioPassage}"`,
+        );
+      } else if (mcqGenerationMode === 'scenario_set') {
+        sectionRequirements.push(
+          `- "scenarioTitle": Concise 3-6 word topic title for Scenario #${scenarioIndex} (distinct from any already-covered topics).\n- "scenarioText": Write ONE authentic FBISE 50/50 Pattern Scenario / Real-World Context / Experimental Data / Problem Stimulus (3-5 crisp sentences with specific numerical values, measurements, reaction/circuit details, or data from ${boardShortName} ${grade} ${subject}).\n- "questions": Generate exactly ${questionCount} linked MCQs strictly based on "scenarioText" (progressing from comprehension to calculation/application/analysis of the scenario), each with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-sentence explanation, and topicTag. Keep each MCQ stem concise—do NOT repeat the full scenario passage inside each question.`,
+        );
+      } else if (mcqGenerationMode === 'general_only') {
+        sectionRequirements.push(
+          `- "questions": Generate exactly ${questionCount} standalone General Section-A MCQs (conceptual, factual, formula, or numerical textbook SLO MCQs). Every MCQ MUST be completely self-contained without needing a shared multi-question passage, with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-sentence explanation, and topicTag.`,
+        );
+      } else {
+        sectionRequirements.push(
+          `- "questions": Generate exactly ${questionCount} rigorous exam MCQs, each with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-2 sentence explanation, and topicTag.`,
+        );
+      }
     } else {
       sectionRequirements.push('- "questions": Return an empty array [].');
     }
@@ -249,9 +309,13 @@ export default async function handler(req: Request): Promise<Response> {
     }
 
     const fbiseMcqCognitiveRule =
-      !isPunjab && questionCount >= 10
-        ? 'FBISE 2026-27 MCQ COGNITIVE MIX: Make ~30% of Section-A MCQs stimulus, experimental/real-world scenario, data-interpretation, or conceptual application based, and ~70% crisp direct conceptual/numerical/factual textbook SLO MCQs.'
-        : '';
+      mcqGenerationMode === 'general_only'
+        ? 'FBISE GENERAL SECTION-A RULE: Generate ONLY independent standalone textbook SLO MCQs (definitions, laws, conceptual application, crisp numericals). Never mention "refer to the scenario".'
+        : mcqGenerationMode === 'scenario_set'
+          ? 'FBISE 50/50 SCENARIO SET RULE: All 4 questions MUST directly depend on and test the provided scenario (concept, calculation/application, inference/reasoning). Ensure each of the 4 MCQs tests a distinct angle of the same scenario.'
+          : !isPunjab && questionCount >= 10
+            ? 'FBISE 2026-27 MCQ COGNITIVE MIX: Make ~30% of Section-A MCQs stimulus, experimental/real-world scenario, data-interpretation, or conceptual application based, and ~70% crisp direct conceptual/numerical/factual textbook SLO MCQs.'
+            : '';
 
     const prompt = [
       `Create a structured assessment paper strictly aligned with the ${boardShortName} textbook curriculum:`,
@@ -292,150 +356,233 @@ export default async function handler(req: Request): Promise<Response> {
     const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
     let response;
     let lastApiErr: unknown = null;
+    const modelErrorDetails: string[] = [];
+    let timedOut = false;
+
+    const extractCompactErrorDetail = (raw: string): string => {
+      const noKey = raw
+        .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[KEY]')
+        .replace(/AQ\.[0-9A-Za-z._-]{15,}/g, '[KEY]');
+      const compact = noKey
+        .replace(/You exceeded your current quota, please check your plan and billing details\.?/gi, '')
+        .replace(/For more information on this error, head to:\s*https?:\/\/\S+/gi, '')
+        .replace(/To monitor your current usage, head to:\s*https?:\/\/\S+/gi, '')
+        .replace(/https?:\/\/\S+/gi, '')
+        .replace(/\\n/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return compact.slice(0, 200);
+    };
+
     for (const modelName of modelsToTry) {
+      const remainingMs = NETLIFY_DEADLINE_MS - (Date.now() - startedAt);
+      if (remainingMs < 1500) {
+        timedOut = true;
+        break;
+      }
+
       try {
-        response = await ai.models.generateContent({
-          model: modelName,
-          contents: prompt,
-          config: {
-            ...(modelName === 'gemini-4-hydrogen'
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                suggestedTitle: {
-                  type: Type.STRING,
-                  description: 'Concise descriptive assessment title (max 100 characters).',
-                },
-                questions: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      prompt: {
-                        type: Type.STRING,
-                        description: 'The MCQ stem.',
+        response = await withTimeout(
+          ai.models.generateContent({
+            model: modelName,
+            contents: prompt,
+            config: {
+              ...(modelName === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  suggestedTitle: {
+                    type: Type.STRING,
+                    description: 'Concise descriptive assessment title (max 100 characters).',
+                  },
+                  ...(needsNewScenarioSchema
+                    ? {
+                        scenarioTitle: {
+                          type: Type.STRING,
+                          description: 'Short 3-6 word title for this scenario set.',
+                        },
+                        scenarioText: {
+                          type: Type.STRING,
+                          description: '3-5 sentence curriculum-aligned scenario / experimental / case-study passage shared across the 4 linked MCQs.',
+                        },
+                      }
+                    : {}),
+                  questions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        prompt: {
+                          type: Type.STRING,
+                          description: 'The MCQ stem.',
+                        },
+                        options: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                          description: 'Exactly 4 answer choices.',
+                        },
+                        correctIndex: {
+                          type: Type.INTEGER,
+                          description: 'Zero-based index (0 to 3) of the correct option.',
+                        },
+                        explanation: {
+                          type: Type.STRING,
+                          description: 'Crisp 1-sentence academic explanation (max 25 words).',
+                        },
+                        topicTag: {
+                          type: Type.STRING,
+                          description: 'Chapter or topic name.',
+                        },
                       },
-                      options: {
-                        type: Type.ARRAY,
-                        items: { type: Type.STRING },
-                        description: 'Exactly 4 answer choices.',
-                      },
-                      correctIndex: {
-                        type: Type.INTEGER,
-                        description: 'Zero-based index (0 to 3) of the correct option.',
-                      },
-                      explanation: {
-                        type: Type.STRING,
-                        description: 'Brief academic explanation for the correct answer.',
-                      },
-                      topicTag: {
-                        type: Type.STRING,
-                        description: 'Chapter or topic name.',
-                      },
+                      required: ['prompt', 'options', 'correctIndex', 'explanation', 'topicTag'],
                     },
-                    required: ['prompt', 'options', 'correctIndex', 'explanation', 'topicTag'],
+                  },
+                  shortQuestions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        prompt: {
+                          type: Type.STRING,
+                          description: 'Short answer question prompt.',
+                        },
+                        suggestedAnswer: {
+                          type: Type.STRING,
+                          description: 'Concise 2-4 line marking-scheme answer.',
+                        },
+                        ...(includeShortOr
+                          ? {
+                              orPrompt: {
+                                type: Type.STRING,
+                                description: 'Distinct alternative OR short question prompt.',
+                              },
+                              orSuggestedAnswer: {
+                                type: Type.STRING,
+                                description: 'Concise 2-4 line marking-scheme answer for the OR prompt.',
+                              },
+                            }
+                          : {}),
+                        topicTag: {
+                          type: Type.STRING,
+                          description: 'Chapter or topic name.',
+                        },
+                      },
+                      required: includeShortOr
+                        ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
+                        : ['prompt', 'suggestedAnswer', 'topicTag'],
+                    },
+                  },
+                  longQuestions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        prompt: {
+                          type: Type.STRING,
+                          description: 'Long / descriptive question prompt.',
+                        },
+                        suggestedAnswer: {
+                          type: Type.STRING,
+                          description: 'Concise structured key points / solution outline.',
+                        },
+                        ...(includeLongOr
+                          ? {
+                              orPrompt: {
+                                type: Type.STRING,
+                                description: 'Distinct alternative OR long/descriptive question prompt.',
+                              },
+                              orSuggestedAnswer: {
+                                type: Type.STRING,
+                                description: 'Concise structured key points for the OR prompt.',
+                              },
+                            }
+                          : {}),
+                        topicTag: {
+                          type: Type.STRING,
+                          description: 'Chapter or topic name.',
+                        },
+                      },
+                      required: includeLongOr
+                        ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
+                        : ['prompt', 'suggestedAnswer', 'topicTag'],
+                    },
                   },
                 },
-                shortQuestions: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      prompt: {
-                        type: Type.STRING,
-                        description: 'Short answer question prompt.',
-                      },
-                      suggestedAnswer: {
-                        type: Type.STRING,
-                        description: 'Concise model answer / rubric (3-5 lines).',
-                      },
-                      ...(includeShortOr
-                        ? {
-                            orPrompt: {
-                              type: Type.STRING,
-                              description: 'Distinct alternative OR short question prompt.',
-                            },
-                            orSuggestedAnswer: {
-                              type: Type.STRING,
-                              description: 'Concise model answer for the OR alternative short question.',
-                            },
-                          }
-                        : {}),
-                      topicTag: {
-                        type: Type.STRING,
-                        description: 'Chapter or topic name.',
-                      },
-                    },
-                    required: includeShortOr
-                      ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
-                      : ['prompt', 'suggestedAnswer', 'topicTag'],
-                  },
-                },
-                longQuestions: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      prompt: {
-                        type: Type.STRING,
-                        description: 'Long / descriptive question prompt.',
-                      },
-                      suggestedAnswer: {
-                        type: Type.STRING,
-                        description: 'Structured key points / solution outline.',
-                      },
-                      ...(includeLongOr
-                        ? {
-                            orPrompt: {
-                              type: Type.STRING,
-                              description: 'Distinct alternative OR long/descriptive question prompt.',
-                            },
-                            orSuggestedAnswer: {
-                              type: Type.STRING,
-                              description: 'Structured key points for the OR alternative long question.',
-                            },
-                          }
-                        : {}),
-                      topicTag: {
-                        type: Type.STRING,
-                        description: 'Chapter or topic name.',
-                      },
-                    },
-                    required: includeLongOr
-                      ? ['prompt', 'suggestedAnswer', 'orPrompt', 'orSuggestedAnswer', 'topicTag']
-                      : ['prompt', 'suggestedAnswer', 'topicTag'],
-                  },
-                },
+                required: needsNewScenarioSchema
+                  ? ['suggestedTitle', 'scenarioTitle', 'scenarioText', 'questions', 'shortQuestions', 'longQuestions']
+                  : ['suggestedTitle', 'questions', 'shortQuestions', 'longQuestions'],
               },
-              required: ['suggestedTitle', 'questions', 'shortQuestions', 'longQuestions'],
             },
-          },
-        });
+          }),
+          remainingMs,
+        );
         if (response) break;
       } catch (apiErr) {
+        if (apiErr instanceof FunctionTimeoutError) {
+          timedOut = true;
+          break;
+        }
         lastApiErr = apiErr;
         const msg = apiErr instanceof Error ? apiErr.message : String(apiErr);
+        modelErrorDetails.push(`${modelName}: ${extractCompactErrorDetail(msg)}`);
         const isQuotaOrRate =
           msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota');
         const isTransient =
           msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand');
-        if (isQuotaOrRate || isTransient) {
+        const isModelNotFound = msg.includes('404') || msg.includes('NOT_FOUND');
+        if (isQuotaOrRate || isTransient || isModelNotFound) {
           continue;
+        }
+        if (
+          msg.includes('API_KEY_INVALID') ||
+          msg.includes('API key not valid') ||
+          msg.includes('PERMISSION_DENIED') ||
+          msg.includes('403')
+        ) {
+          return jsonResponse(
+            {
+              error:
+                'GEMINI_API_KEY on Netlify appears invalid or lacks permission. Please verify your Gemini API key in Netlify Environment variables and redeploy.',
+            },
+            403,
+          );
         }
         throw apiErr;
       }
     }
+
+    if (timedOut && !response) {
+      return jsonResponse(
+        {
+          error:
+            'AI batch exceeded Netlify 10-second limit; automatically retrying with a smaller batch.',
+        },
+        504,
+      );
+    }
+
     if (!response) {
       const lastMsg = lastApiErr instanceof Error ? lastApiErr.message : String(lastApiErr ?? '');
+      const combinedDetails = modelErrorDetails.join(' | ').slice(0, 420);
       if (lastMsg.includes('429') || lastMsg.includes('RESOURCE_EXHAUSTED') || lastMsg.includes('quota')) {
+        const isZeroQuota =
+          /limit\s*[:=]\s*['"]?0\b/i.test(lastMsg) ||
+          /"quotaValue"\s*:\s*"0"/i.test(lastMsg) ||
+          /limit\s*[:=]\s*['"]?0\b/i.test(combinedDetails);
+        const isDailyLimit = /perday|per_day|daily/i.test(lastMsg) || /perday|per_day|daily/i.test(combinedDetails);
+        const reasonSuffix = combinedDetails ? ` (${combinedDetails})` : '';
         return jsonResponse(
           {
-            error:
-              'Daily AI free-tier request limit reached temporarily. Please wait a little while and try again, or add questions manually below.',
+            quotaScope: isZeroQuota || isDailyLimit ? 'daily' : 'minute',
+            error: isZeroQuota
+              ? `This Google project has 0 free Gemini quota (make sure you create a key in a NEW project at aistudio.google.com/apikey or enable billing).${reasonSuffix}`
+              : isDailyLimit
+                ? `Daily AI free-tier request limit reached for today on this Google project. Create a key in a NEW project at aistudio.google.com/apikey or wait for daily reset.${reasonSuffix}`
+                : `AI per-minute rate limit reached temporarily. Please wait 30–60 seconds and try again.${reasonSuffix}`,
           },
           429,
         );
@@ -454,8 +601,15 @@ export default async function handler(req: Request): Promise<Response> {
       return jsonResponse({ error: 'Model returned an empty response.' }, 502);
     }
 
-    const parsed = JSON.parse(rawText) as {
+    const cleanedText = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    let parsed: {
       suggestedTitle?: string;
+      scenarioTitle?: string;
+      scenarioText?: string;
       questions?: Array<{
         prompt?: string;
         options?: string[];
@@ -478,6 +632,28 @@ export default async function handler(req: Request): Promise<Response> {
         topicTag?: string;
       }>;
     };
+    try {
+      parsed = JSON.parse(cleanedText) as typeof parsed;
+    } catch {
+      return jsonResponse({ error: 'AI returned incomplete JSON. Retrying batch...' }, 502);
+    }
+
+    const resolvedScenarioText =
+      mcqGenerationMode === 'scenario_set'
+        ? (rawScenarioPassage || String(parsed.scenarioText ?? '').trim()).slice(0, 1600)
+        : '';
+    const resolvedScenarioTitle =
+      mcqGenerationMode === 'scenario_set'
+        ? (
+            rawScenarioTitle ||
+            String(parsed.scenarioTitle ?? '').trim() ||
+            `Scenario ${scenarioIndex}`
+          ).slice(0, 160)
+        : '';
+    const resolvedScenarioId =
+      mcqGenerationMode === 'scenario_set' && resolvedScenarioText
+        ? `scen-${scenarioIndex}`
+        : '';
 
     const sanitizedQuestions: GeneratedQuestion[] = questionCount > 0
       ? (parsed.questions ?? [])
@@ -499,6 +675,13 @@ export default async function handler(req: Request): Promise<Response> {
               correctIndex: idx,
               explanation: String(q.explanation ?? 'Verified curriculum answer.').trim().slice(0, 600),
               topicTag: String(q.topicTag ?? subject).trim().slice(0, 80),
+              ...(resolvedScenarioText
+                ? {
+                    scenarioId: resolvedScenarioId,
+                    scenarioTitle: resolvedScenarioTitle,
+                    scenarioText: resolvedScenarioText,
+                  }
+                : {}),
             };
           })
       : [];

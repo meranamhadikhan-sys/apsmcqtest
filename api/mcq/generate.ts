@@ -36,6 +36,9 @@ interface GeneratedQuestion {
   correctIndex: number;
   explanation: string;
   topicTag: string;
+  scenarioId?: string;
+  scenarioTitle?: string;
+  scenarioText?: string;
 }
 
 interface GeneratedSubjectiveQuestion {
@@ -141,6 +144,22 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       typeof body.fbiseExclusionClause === 'string'
         ? body.fbiseExclusionClause.trim().slice(0, 2600)
         : '';
+
+    const mcqGenerationMode =
+      body.mcqGenerationMode === 'general_only' || body.mcqGenerationMode === 'scenario_set'
+        ? body.mcqGenerationMode
+        : undefined;
+    const rawScenarioIndex = Number(body.scenarioIndex);
+    const scenarioIndex =
+      Number.isInteger(rawScenarioIndex) && rawScenarioIndex >= 1 && rawScenarioIndex <= 30
+        ? rawScenarioIndex
+        : 1;
+    const rawScenarioPassage =
+      typeof body.scenarioPassage === 'string' ? body.scenarioPassage.trim().slice(0, 1600) : '';
+    const rawScenarioTitle =
+      typeof body.scenarioTitle === 'string' ? body.scenarioTitle.trim().slice(0, 160) : '';
+    const needsNewScenarioSchema =
+      mcqGenerationMode === 'scenario_set' && questionCount > 0 && !rawScenarioPassage;
 
     if (!VALID_GRADES.includes(grade)) {
       res.status(400).json({ error: 'Invalid grade. Choose 9th, 10th, 1st A, or 2nd Year.' });
@@ -253,9 +272,23 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
     const sectionRequirements: string[] = [];
     if (questionCount > 0) {
-      sectionRequirements.push(
-        `- "questions": Generate exactly ${questionCount} rigorous exam MCQs, each with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-2 sentence explanation, and topicTag.`,
-      );
+      if (mcqGenerationMode === 'scenario_set' && rawScenarioPassage) {
+        sectionRequirements.push(
+          `- "questions": Using strictly the GIVEN SCENARIO PASSAGE below, generate exactly ${questionCount} new MCQ directly based on that scenario (with 4 distinct options without "A)" prefix, accurate correctIndex 0-3, 1-2 sentence explanation, and topicTag). Do NOT repeat already-generated prompts.\nGIVEN SCENARIO (${rawScenarioTitle || `Scenario ${scenarioIndex}`}): "${rawScenarioPassage}"`,
+        );
+      } else if (mcqGenerationMode === 'scenario_set') {
+        sectionRequirements.push(
+          `- "scenarioTitle": Concise 3-6 word topic title for Scenario #${scenarioIndex} (distinct from any already-covered topics).\n- "scenarioText": Write ONE authentic FBISE 50/50 Pattern Scenario / Real-World Context / Experimental Data / Problem Stimulus (3-5 crisp sentences with specific numerical values, measurements, reaction/circuit details, or data from ${boardShortName} ${grade} ${subject}).\n- "questions": Generate exactly ${questionCount} linked MCQs strictly based on "scenarioText" (progressing from comprehension to calculation/application/analysis of the scenario), each with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-2 sentence explanation, and topicTag. Keep each MCQ stem concise—do NOT repeat the full scenario passage inside each question.`,
+        );
+      } else if (mcqGenerationMode === 'general_only') {
+        sectionRequirements.push(
+          `- "questions": Generate exactly ${questionCount} standalone General Section-A MCQs (conceptual, factual, formula, or numerical textbook SLO MCQs). Every MCQ MUST be completely self-contained without needing a shared multi-question passage, with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-2 sentence explanation, and topicTag.`,
+        );
+      } else {
+        sectionRequirements.push(
+          `- "questions": Generate exactly ${questionCount} rigorous exam MCQs, each with 4 distinct options (without "A)" prefix), accurate correctIndex (0-3), 1-2 sentence explanation, and topicTag.`,
+        );
+      }
     } else {
       sectionRequirements.push('- "questions": Return an empty array [].');
     }
@@ -281,9 +314,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     }
 
     const fbiseMcqCognitiveRule =
-      !isPunjab && questionCount >= 10
-        ? 'FBISE 2026-27 MCQ COGNITIVE MIX: Make ~30% of Section-A MCQs stimulus, experimental/real-world scenario, data-interpretation, or conceptual application based, and ~70% crisp direct conceptual/numerical/factual textbook SLO MCQs.'
-        : '';
+      mcqGenerationMode === 'general_only'
+        ? 'FBISE GENERAL SECTION-A RULE: Generate ONLY independent standalone textbook SLO MCQs (definitions, laws, conceptual application, crisp numericals). Never mention "refer to the scenario".'
+        : mcqGenerationMode === 'scenario_set'
+          ? 'FBISE 50/50 SCENARIO SET RULE: All 4 questions MUST directly depend on and test the provided scenario (concept, calculation/application, inference/reasoning). Ensure each of the 4 MCQs tests a distinct angle of the same scenario.'
+          : !isPunjab && questionCount >= 10
+            ? 'FBISE 2026-27 MCQ COGNITIVE MIX: Make ~30% of Section-A MCQs stimulus, experimental/real-world scenario, data-interpretation, or conceptual application based, and ~70% crisp direct conceptual/numerical/factual textbook SLO MCQs.'
+            : '';
 
     const prompt = [
       `Create a structured assessment paper strictly aligned with the ${boardShortName} textbook curriculum:`,
@@ -344,6 +381,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
                   type: Type.STRING,
                   description: 'Concise descriptive assessment title (max 100 characters).',
                 },
+                ...(needsNewScenarioSchema
+                  ? {
+                      scenarioTitle: {
+                        type: Type.STRING,
+                        description: 'Short 3-6 word title for this scenario set.',
+                      },
+                      scenarioText: {
+                        type: Type.STRING,
+                        description: '3-5 sentence curriculum-aligned scenario / experimental / case-study passage shared across the 4 linked MCQs.',
+                      },
+                    }
+                  : {}),
                 questions: {
                   type: Type.ARRAY,
                   items: {
@@ -445,7 +494,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
                   },
                 },
               },
-              required: ['suggestedTitle', 'questions', 'shortQuestions', 'longQuestions'],
+              required: needsNewScenarioSchema
+                ? ['suggestedTitle', 'scenarioTitle', 'scenarioText', 'questions', 'shortQuestions', 'longQuestions']
+                : ['suggestedTitle', 'questions', 'shortQuestions', 'longQuestions'],
             },
           },
           });
@@ -497,6 +548,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
     const parsed = JSON.parse(rawText) as {
       suggestedTitle?: string;
+      scenarioTitle?: string;
+      scenarioText?: string;
       questions?: Array<{
         prompt?: string;
         options?: string[];
@@ -520,6 +573,23 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       }>;
     };
 
+    const resolvedScenarioText =
+      mcqGenerationMode === 'scenario_set'
+        ? (rawScenarioPassage || String(parsed.scenarioText ?? '').trim()).slice(0, 1600)
+        : '';
+    const resolvedScenarioTitle =
+      mcqGenerationMode === 'scenario_set'
+        ? (
+            rawScenarioTitle ||
+            String(parsed.scenarioTitle ?? '').trim() ||
+            `Scenario ${scenarioIndex}`
+          ).slice(0, 160)
+        : '';
+    const resolvedScenarioId =
+      mcqGenerationMode === 'scenario_set' && resolvedScenarioText
+        ? `scen-${scenarioIndex}`
+        : '';
+
     const sanitizedQuestions: GeneratedQuestion[] = questionCount > 0
       ? (parsed.questions ?? [])
           .slice(0, questionCount)
@@ -540,6 +610,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
               correctIndex: idx,
               explanation: String(q.explanation ?? 'Verified curriculum answer.').trim().slice(0, 600),
               topicTag: String(q.topicTag ?? subject).trim().slice(0, 80),
+              ...(resolvedScenarioText
+                ? {
+                    scenarioId: resolvedScenarioId,
+                    scenarioTitle: resolvedScenarioTitle,
+                    scenarioText: resolvedScenarioText,
+                  }
+                : {}),
             };
           })
       : [];

@@ -147,6 +147,69 @@ export function estimateSectionATimeMinutes(
   return isSscGrade(grade) ? 20 : 25;
 }
 
+export interface McqBlueprintSplit {
+  generalCount: number;
+  scenarioCount: number;
+  scenarioSetsCount: number;
+  mcqsPerScenario: number;
+}
+
+/**
+ * Returns the official FBISE New 50/50 General vs Scenario-Based MCQ split:
+ * - 9th / 10th (SSC) Math (48 MCQs): 32 General + 16 Scenario (4 sets × 4 MCQs)
+ * - 9th / 10th (SSC) Phy/Chem/Bio/CS (60 MCQs): 40 General + 20 Scenario (5 sets × 4 MCQs)
+ * - 11th / 12th (HSSC) Math (64 MCQs): 40 General + 24 Scenario (6 sets × 4 MCQs)
+ * - 11th / 12th (HSSC) Phy/Chem/Bio/CS (80 MCQs): 56 General + 24 Scenario (6 sets × 4 MCQs)
+ */
+export function getFbiseMcqSplit(
+  board: ExamBoard,
+  grade: GradeLevel,
+  subject: SubjectName,
+  rawMode: FbisePatternMode,
+  requestedMcqCount: number,
+): McqBlueprintSplit {
+  const safeCount = Math.max(0, Math.floor(requestedMcqCount || 0));
+  const mode: FbisePatternMode = rawMode === 'apsacs_official' ? 'official_new' : rawMode;
+  const isStemSubject = subject === 'Math' || SCIENCE_SUBJECTS.has(subject);
+
+  if (board !== 'fbise_nbf' || mode !== 'reformed_50_50' || !isStemSubject || safeCount < 8) {
+    return {
+      generalCount: safeCount,
+      scenarioCount: 0,
+      scenarioSetsCount: 0,
+      mcqsPerScenario: 4,
+    };
+  }
+
+  const ssc = isSscGrade(grade);
+  const officialTotal =
+    subject === 'Math' ? (ssc ? 48 : 64) : ssc ? 60 : 80;
+  const officialScenario =
+    subject === 'Math' ? (ssc ? 16 : 24) : ssc ? 20 : 24;
+
+  if (safeCount === officialTotal) {
+    return {
+      generalCount: officialTotal - officialScenario,
+      scenarioCount: officialScenario,
+      scenarioSetsCount: officialScenario / 4,
+      mcqsPerScenario: 4,
+    };
+  }
+
+  // Custom MCQ count while FBISE 50/50 STEM is active: keep proportional sets of 4 MCQs
+  const ratio = officialScenario / officialTotal;
+  const rawSets = Math.round((safeCount * ratio) / 4);
+  const maxSets = Math.floor(safeCount / 4);
+  const scenarioSetsCount = Math.min(maxSets, Math.max(1, rawSets));
+  const scenarioCount = scenarioSetsCount * 4;
+  return {
+    generalCount: Math.max(0, safeCount - scenarioCount),
+    scenarioCount,
+    scenarioSetsCount,
+    mcqsPerScenario: 4,
+  };
+}
+
 export function getOfficialPattern(
   board: ExamBoard,
   grade: GradeLevel,
